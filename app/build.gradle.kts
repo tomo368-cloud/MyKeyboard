@@ -5,14 +5,14 @@ plugins {
 
 android {
     namespace = "sk.tvoja.klavesnica"
-    compileSdk = 35
+    compileSdk = 34
 
     defaultConfig {
         applicationId = "sk.tvoja.klavesnica"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        targetSdk = 34
+        versionCode = 3
+        versionName = "3.0"
     }
 
     buildTypes {
@@ -32,5 +32,5 @@ android {
 }
 
 dependencies {
-    // Klávesnica využíva čisté Android SDK, žiadne externé knižnice nie sú potrebné
+    implementation("androidx.core:core-ktx:1.13.1")
 }
