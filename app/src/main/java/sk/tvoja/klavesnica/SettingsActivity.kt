@@ -42,7 +42,7 @@ class SettingsActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "Moja SK Klávesnica v3.3"
+            text = "Moja SK Klávesnica v3.4"
             textSize = 24f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)

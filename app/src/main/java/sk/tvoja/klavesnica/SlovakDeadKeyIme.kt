@@ -90,7 +90,8 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
     private var lastCommittedKeyCode = ""
     private var lastCommittedKeyTime = 0L
 
-    // Sledovanie opráv a návrhov slov
+    // Sledovanie opráv a návrhov slov (vstavaný offline SK slovník + systémový fallback)
+    private lateinit var typoEngine: SlovakTypoEngine
     private var spellCheckerSession: SpellCheckerSession? = null
     private var currentSuggestions = listOf<String>()
     private var lastAutoCorrectedOriginal: String? = null
@@ -238,6 +239,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
 
     override fun onCreate() {
         super.onCreate()
+        typoEngine = SlovakTypoEngine(this)
         loadClipboardHistory()
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager?.addPrimaryClipChangedListener(clipListener)
@@ -616,6 +618,24 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         rootLayout.addView(gridContainer)
     }
 
+    private fun keyCenterDistSq(entry: KeyEntry, screenX: Float, screenY: Float): Float {
+        val b = entry.button
+        val bLoc = IntArray(2)
+        b.getLocationOnScreen(bLoc)
+        val left = bLoc[0].toFloat()
+        val top = bLoc[1].toFloat()
+        val right = left + b.width
+        val bottom = top + b.height
+
+        // Pre široké klávesy (SPACE, SHIFT, DEL, ENTER) meriame vzdialenosť k najbližšiemu bodu vnútri jadra tlačidla
+        val clampedX = screenX.coerceIn(left + b.width * 0.15f, right - b.width * 0.15f)
+        // Mierny vertikálny posun ťažiska (+10 % výšky), pretože palec dopadá nižšie než stred písmena
+        val cy = (top + bottom) / 2f + (b.height * 0.10f)
+        val dx = screenX - clampedX
+        val dy = screenY - cy
+        return dx * dx + dy * dy
+    }
+
     private fun findKeyAt(container: View, x: Float, y: Float): KeyEntry? {
         if (activeKeyEntries.isEmpty()) return null
         val cLoc = IntArray(2)
@@ -623,28 +643,11 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         val screenX = cLoc[0] + x
         val screenY = cLoc[1] + y
 
-        val bLoc = IntArray(2)
         var bestEntry: KeyEntry? = null
         var bestDistSq = Float.MAX_VALUE
 
         for (entry in activeKeyEntries) {
-            val b = entry.button
-            b.getLocationOnScreen(bLoc)
-            val left = bLoc[0].toFloat()
-            val top = bLoc[1].toFloat()
-            val right = left + b.width
-            val bottom = top + b.height
-
-            if (screenX >= left && screenX <= right && screenY >= top && screenY <= bottom) {
-                return entry
-            }
-
-            // Mierny vertikálny posun ťažiska (+12 % výšky), pretože palec na mobile prirodzene ťuká nižšie
-            val cx = (left + right) / 2f
-            val cy = (top + bottom) / 2f + (b.height * 0.12f)
-            val dx = screenX - cx
-            val dy = screenY - cy
-            val distSq = dx * dx + dy * dy
+            val distSq = keyCenterDistSq(entry, screenX, screenY)
             if (distSq < bestDistSq) {
                 bestDistSq = distSq
                 bestEntry = entry
@@ -760,7 +763,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                         }
                     }
 
-                    // 2. Korekcia prsta (slide-to-key): ak prst skĺzol vedľa na susedný kláves skôr než sa zdvihol
+                    // 2. Anti-drift ochrana pri zdvíhaní palca: kláves sa prepne len pri úmyselnom presune hlboko do stredu iného klávesu
                     if (!state.committedOnDown &&
                         !state.swipeTriggered &&
                         !state.longPressTriggered &&
@@ -771,12 +774,20 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                             hoveredEntry.code != state.keyEntry.code &&
                             hoveredEntry.code !in listOf("SPACE", "SHIFT", "DEL", "123", "ABC", "EMOJI", "ENTER")
                         ) {
-                            state.keyEntry.button.isPressed = false
-                            state.longPressRunnable?.let { handler.removeCallbacks(it) }
-                            state.keyEntry = hoveredEntry
-                            hoveredEntry.button.isPressed = true
-                            showKeyPreview(hoveredEntry)
-                            scheduleLongPressForState(state)
+                            val cLoc = IntArray(2)
+                            container.getLocationOnScreen(cLoc)
+                            val sx = cLoc[0] + curX
+                            val sy = cLoc[1] + curY
+                            val distOld = keyCenterDistSq(state.keyEntry, sx, sy)
+                            val distNew = keyCenterDistSq(hoveredEntry, sx, sy)
+                            if (distNew < distOld * 0.45f) {
+                                state.keyEntry.button.isPressed = false
+                                state.longPressRunnable?.let { handler.removeCallbacks(it) }
+                                state.keyEntry = hoveredEntry
+                                hoveredEntry.button.isPressed = true
+                                showKeyPreview(hoveredEntry)
+                                scheduleLongPressForState(state)
+                            }
                         }
                     }
 
@@ -974,6 +985,9 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             }
         }
 
+        if (currentWord.length >= 3) {
+            typoEngine.learnWord(currentWord)
+        }
         lastAutoCorrectedOriginal = null
         lastAutoCorrectedReplacement = null
         ic.commitText(" ", 1)
@@ -1009,10 +1023,25 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             clearSuggestions()
             return
         }
-        val session = spellCheckerSession ?: return
-        try {
-            session.getSentenceSuggestions(arrayOf(TextInfo(word)), 4)
-        } catch (_: Exception) {
+
+        // 1. Okamžitý offline slovenský slovník s QWERTZ blízkosťou klávesov
+        val localSuggestions = typoEngine.getSuggestions(word, 3)
+        if (localSuggestions.isNotEmpty()) {
+            currentSuggestions = localSuggestions.map { applySourceWordCasing(word, it) }
+            updateStatusIndicator()
+            return
+        }
+
+        // 2. Záložný systémový SpellChecker ak slovo nie je v lokálnom slovníku
+        val session = spellCheckerSession
+        if (session != null) {
+            try {
+                session.getSentenceSuggestions(arrayOf(TextInfo(word)), 4)
+            } catch (_: Exception) {
+                clearSuggestions()
+            }
+        } else {
+            clearSuggestions()
         }
     }
 
@@ -1030,6 +1059,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             val cased = applySourceWordCasing(currentWord, replacement)
             ic.deleteSurroundingText(currentWord.length, 0)
             ic.commitText("$cased ", 1)
+            typoEngine.learnWord(cased)
             lastAutoCorrectedOriginal = currentWord
             lastAutoCorrectedReplacement = cased
             if (isShifted && !isCapsLock) {
