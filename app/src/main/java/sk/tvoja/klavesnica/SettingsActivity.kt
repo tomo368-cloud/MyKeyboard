@@ -41,7 +41,7 @@ class SettingsActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "Moja SK Klávesnica"
+            text = "Moja SK Klávesnica v3.0"
             textSize = 24f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -56,7 +56,6 @@ class SettingsActivity : Activity() {
         }
         root.addView(subtitle)
 
-        // Karta pre povolenie screenshotov
         val permCard = createCard(density)
         val permTitle = TextView(this).apply {
             text = "Prístup k poslednému screenshotu"
@@ -90,7 +89,6 @@ class SettingsActivity : Activity() {
         permCard.addView(permBtn)
         root.addView(permCard)
 
-        // Karta s posuvníkmi
         val sizeCard = createCard(density)
 
         addSliderControl(
@@ -143,7 +141,6 @@ class SettingsActivity : Activity() {
 
         root.addView(sizeCard)
 
-        // Tlačidlá na zapnutie a prepnutie klávesnice
         val enableBtn = createActionButton("1. Zapnúť klávesnicu v systéme", "#2A2A2A", density).apply {
             setOnClickListener {
                 startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))

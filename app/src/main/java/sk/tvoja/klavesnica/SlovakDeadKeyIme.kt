@@ -74,7 +74,6 @@ class SlovakDeadKeyIme : InputMethodService() {
         }
     }
 
-    // Diakritické mapy pre post-modifier / dead key
     private val acuteMap = mapOf(
         "a" to "á", "A" to "Á",
         "e" to "é", "E" to "É",
@@ -99,7 +98,6 @@ class SlovakDeadKeyIme : InputMethodService() {
     private val circumflexMap = mapOf("o" to "ô", "O" to "Ô")
     private val umlautMap = mapOf("a" to "ä", "A" to "Ä")
 
-    // Slovenské alternatívne znaky pri dlhom podržaní klávesu
     private val longPressAlternatives = mapOf(
         "a" to listOf("á", "ä"),
         "c" to listOf("č"),
@@ -381,7 +379,6 @@ class SlovakDeadKeyIme : InputMethodService() {
                         else -> 18f
                     }
 
-                    // Vizuálne vycentrovanie horných diakritických znamienok ´ a ˇ
                     if (keyCode in listOf("´", "ˇ")) {
                         setPadding(0, (7 * density).toInt(), 0, 0)
                     } else {
@@ -403,7 +400,6 @@ class SlovakDeadKeyIme : InputMethodService() {
                         shiftButtonRef = this
                     }
 
-                    // Okamžitá odozva bez čakania na systémový OnClickListener + vlastný časovač dlhého podržania
                     when (keyCode) {
                         "DEL" -> {
                             setOnTouchListener { v, event ->
@@ -568,7 +564,6 @@ class SlovakDeadKeyIme : InputMethodService() {
                     handler.removeCallbacks(longPressRunnable)
 
                     if (longPressTriggered) {
-                        // Ak používateľ pustil prst na niektorom z tlačidiel v bubline (alebo ak je tam len jedna voľba)
                         val selectedBtn = activePopupButtons.firstOrNull { it.second.isPressed }
                             ?: if (activePopupButtons.size == 1) activePopupButtons.first() else null
 
@@ -577,7 +572,6 @@ class SlovakDeadKeyIme : InputMethodService() {
                             altPopup = null
                             commitTextWithSmartRules(selectedBtn.first)
                         }
-                        // Ak je v bubline viac možností (napr. á / ä) a používateľ len zdvihol prst bez posunu, bublina zostane otvorená na ťuknutie
                     } else {
                         handleKeyPress(keyCode)
                     }
@@ -623,7 +617,6 @@ class SlovakDeadKeyIme : InputMethodService() {
                 typeface = Typeface.DEFAULT_BOLD
                 setTextColor(Color.WHITE)
                 setPadding(0, 0, 0, 0)
-                // Prvá možnosť je predvolene zvýraznená
                 background = createKeyDrawable(
                     if (index == 0) "#2E5BFF" else "#3A3A3A",
                     "#5B7FFF",
