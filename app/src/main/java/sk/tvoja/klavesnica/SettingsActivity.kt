@@ -1,0 +1,263 @@
+package sk.tvoja.klavesnica
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.view.Gravity
+import android.view.inputmethod.InputMethodManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+
+class SettingsActivity : Activity() {
+
+    private lateinit var permStatusText: TextView
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val prefs = getSharedPreferences("keyboard_prefs", Context.MODE_PRIVATE)
+        val density = resources.displayMetrics.density
+
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#121212"))
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (20 * density).toInt()
+            setPadding(pad, pad, pad, pad)
+        }
+
+        val title = TextView(this).apply {
+            text = "Moja SK Klávesnica"
+            textSize = 24f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        }
+        root.addView(title)
+
+        val subtitle = TextView(this).apply {
+            text = "Nastavenie rozmerov, medzier a prístupu k screenshotom"
+            textSize = 14f
+            setTextColor(Color.parseColor("#AAAAAA"))
+            setPadding(0, (4 * density).toInt(), 0, (20 * density).toInt())
+        }
+        root.addView(subtitle)
+
+        // Karta pre povolenie screenshotov
+        val permCard = createCard(density)
+        val permTitle = TextView(this).apply {
+            text = "Prístup k poslednému screenshotu"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        }
+        permCard.addView(permTitle)
+
+        permStatusText = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, (6 * density).toInt(), 0, (12 * density).toInt())
+        }
+        permCard.addView(permStatusText)
+        updatePermissionStatus()
+
+        val permBtn = createActionButton("Povoliť prístup k screenshotom", "#2E5BFF", density).apply {
+            setOnClickListener {
+                val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    Manifest.permission.READ_MEDIA_IMAGES
+                } else {
+                    Manifest.permission.READ_EXTERNAL_STORAGE
+                }
+                if (checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED) {
+                    Toast.makeText(this@SettingsActivity, "Povolenie je už aktívne!", Toast.LENGTH_SHORT).show()
+                } else {
+                    requestPermissions(arrayOf(perm), 101)
+                }
+            }
+        }
+        permCard.addView(permBtn)
+        root.addView(permCard)
+
+        // Karta s posuvníkmi
+        val sizeCard = createCard(density)
+
+        addSliderControl(
+            container = sizeCard,
+            label = "Výška klávesov",
+            unit = "dp",
+            min = 38,
+            max = 72,
+            current = prefs.getInt("key_height_dp", 50),
+            density = density
+        ) { value ->
+            prefs.edit().putInt("key_height_dp", value).apply()
+        }
+
+        addSliderControl(
+            container = sizeCard,
+            label = "Medzery medzi klávesmi",
+            unit = "dp",
+            min = 2,
+            max = 14,
+            current = prefs.getInt("key_gap_dp", 6),
+            density = density
+        ) { value ->
+            prefs.edit().putInt("key_gap_dp", value).apply()
+        }
+
+        addSliderControl(
+            container = sizeCard,
+            label = "Zaoblenie rohov klávesov",
+            unit = "dp",
+            min = 0,
+            max = 24,
+            current = prefs.getInt("key_radius_dp", 10),
+            density = density
+        ) { value ->
+            prefs.edit().putInt("key_radius_dp", value).apply()
+        }
+
+        root.addView(sizeCard)
+
+        // Tlačidlá na zapnutie a prepnutie klávesnice
+        val enableBtn = createActionButton("1. Zapnúť klávesnicu v systéme", "#2A2A2A", density).apply {
+            setOnClickListener {
+                startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+            }
+        }
+        root.addView(enableBtn)
+
+        val switchBtn = createActionButton("2. Vybrať Moja SK Klávesnica", "#00A86B", density).apply {
+            setOnClickListener {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                imm.showInputMethodPicker()
+            }
+        }
+        root.addView(switchBtn)
+
+        scroll.addView(root)
+        setContentView(scroll)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        updatePermissionStatus()
+    }
+
+    private fun updatePermissionStatus() {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        val granted = checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            permStatusText.text = "Stav: Povolené (posledný screenshot sa zobrazí v schránke)"
+            permStatusText.setTextColor(Color.parseColor("#4ADE80"))
+        } else {
+            permStatusText.text = "Stav: Nepovolené (klikni nižšie pre zobrazenie screenshotov v schránke)"
+            permStatusText.setTextColor(Color.parseColor("#F87171"))
+        }
+    }
+
+    private fun createCard(density: Float): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (16 * density).toInt()
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1E1E1E"))
+                cornerRadius = 14 * density
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                setMargins(0, 0, 0, (16 * density).toInt())
+            }
+        }
+    }
+
+    private fun createActionButton(textLabel: String, hexColor: String, density: Float): Button {
+        return Button(this).apply {
+            text = textLabel
+            isAllCaps = false
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(hexColor))
+                cornerRadius = 10 * density
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (48 * density).toInt()
+            ).apply {
+                setMargins(0, (6 * density).toInt(), 0, (6 * density).toInt())
+            }
+        }
+    }
+
+    private fun addSliderControl(
+        container: LinearLayout,
+        label: String,
+        unit: String,
+        min: Int,
+        max: Int,
+        current: Int,
+        density: Float,
+        onChanged: (Int) -> Unit
+    ) {
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (8 * density).toInt(), 0, (4 * density).toInt())
+        }
+
+        val labelView = TextView(this).apply {
+            text = label
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val valueView = TextView(this).apply {
+            text = "$current $unit"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#60A5FA"))
+            gravity = Gravity.END
+        }
+
+        headerRow.addView(labelView)
+        headerRow.addView(valueView)
+        container.addView(headerRow)
+
+        val seekBar = SeekBar(this).apply {
+            this.max = max - min
+            progress = (current - min).coerceIn(0, max - min)
+            setPadding(0, (4 * density).toInt(), 0, (14 * density).toInt())
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    val actual = min + p
+                    valueView.text = "$actual $unit"
+                    onChanged(actual)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+        container.addView(seekBar)
+    }
+}

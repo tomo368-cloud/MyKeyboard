@@ -1,30 +1,77 @@
 package sk.tvoja.klavesnica
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.ContentUris
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.inputmethodservice.InputMethodService
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputContentInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.PopupWindow
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONArray
 
 class SlovakDeadKeyIme : InputMethodService() {
 
+    private enum class PanelMode { LETTERS, SYMBOLS, EMOJI, CLIPBOARD }
+
+    private var currentMode = PanelMode.LETTERS
     private var isShifted = false
     private var isCapsLock = false
-    private var isSymbolMode = false
     private var pendingDeadKey: String? = null
+    private var selectedEmojiCategory = 0
 
     private lateinit var rootLayout: LinearLayout
+    private var currentEditorInfo: EditorInfo? = null
+    private var dotPopup: PopupWindow? = null
 
-    // Mapovanie pre dĺžeň (´)
+    private val repeatHandler = Handler(Looper.getMainLooper())
+    private var isDeleting = false
+
+    private val clipboardHistory = mutableListOf<String>()
+    private var clipboardManager: ClipboardManager? = null
+
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        val clip = clipboardManager?.primaryClip ?: return@OnPrimaryClipChangedListener
+        if (clip.itemCount > 0) {
+            val text = clip.getItemAt(0).coerceToText(this)?.toString()?.trim()
+            if (!text.isNullOrEmpty()) {
+                addClipToHistory(text)
+            }
+        }
+    }
+
+    // Diakritické mapy
     private val acuteMap = mapOf(
         "a" to "á", "A" to "Á",
         "e" to "é", "E" to "É",
@@ -36,7 +83,6 @@ class SlovakDeadKeyIme : InputMethodService() {
         "y" to "ý", "Y" to "Ý"
     )
 
-    // Mapovanie pre mäkčeň (ˇ)
     private val caronMap = mapOf(
         "c" to "č", "C" to "Č",
         "d" to "ď", "D" to "Ď",
@@ -47,29 +93,78 @@ class SlovakDeadKeyIme : InputMethodService() {
         "z" to "ž", "Z" to "Ž"
     )
 
-    // Mapovanie pre vokáň (^) a prehlásku (¨)
     private val circumflexMap = mapOf("o" to "ô", "O" to "Ô")
     private val umlautMap = mapOf("a" to "ä", "A" to "Ä")
 
+    // Rozloženie s horným radom čísel 1-0 a tlačidlom EMOJI medzi čiarkou a medzerníkom
     private val letterRows = listOf(
+        listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
         listOf("q", "w", "e", "r", "t", "z", "u", "i", "o", "p"),
         listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "´"),
         listOf("SHIFT", "y", "x", "c", "v", "b", "n", "m", "ˇ", "DEL"),
-        listOf("123", ",", "SPACE", ".", "ENTER")
+        listOf("123", ",", "EMOJI", "SPACE", ".", "ENTER")
     )
 
     private val symbolRows = listOf(
         listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
         listOf("@", "#", "€", "_", "&", "-", "+", "(", ")", "/"),
         listOf("^", "¨", "*", "\"", "'", ":", ";", "!", "?", "DEL"),
-        listOf("ABC", ",", "SPACE", ".", "ENTER")
+        listOf("ABC", ",", "EMOJI", "SPACE", ".", "ENTER")
     )
+
+    private val emojiCategories = listOf(
+        "😀" to listOf(
+            "😀", "😃", "😄", "😁", "😆", "😅", "🤣", "😂",
+            "🙂", "🙃", "😉", "😊", "😇", "🥰", "😍", "🤩",
+            "😘", "😋", "😛", "😜", "🤪", "😝", "🤗", "🤭",
+            "🤫", "🤔", "🤐", "🤨", "😐", "😑", "😶", "😏",
+            "😒", "🙄", "😬", "😌", "😔", "😪", "😴", "😷",
+            "🤒", "🤕", "🤢", "🤮", "🤧", "🥵", "🥶", "🥴",
+            "😵", "🤯", "🤠", "🥳", "😎", "🤓", "🧐", "😕",
+            "😟", "🙁", "😮", "😯", "😲", "😳", "🥺", "😦",
+            "😭", "😤", "😠", "😡", "🤬", "😈", "💀", "💩"
+        ),
+        "👍" to listOf(
+            "👍", "👎", "👌", "🤌", "🤏", "✌️", "🤞", "🤟",
+            "🤘", "🤙", "👈", "👉", "👆", "👇", "☝️", "👋",
+            "🤚", "🖐️", "✋", "🖖", "👏", "🙌", "👐", "🤲",
+            "🤝", "🙏", "✍️", "💪", "🦾", "👀", "🧠", "🫀"
+        ),
+        "❤️" to listOf(
+            "❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "🤍",
+            "🤎", "💔", "❣️", "💕", "💞", "💓", "💗", "💖",
+            "💘", "💝", "🔥", "✨", "⭐", "🌟", "💫", "💥",
+            "💯", "✅", "❌", "⚠️", "🚀", "🎉", "🎊", "🏆"
+        ),
+        "☕" to listOf(
+            "☕", "🍵", "🥤", "🍺", "🍻", "🥂", "🍷", "🥃",
+            "🍕", "🍔", "🍟", "🌭", "🥪", "🌮", "🥩", "🍗",
+            "🍎", "🍌", "🍓", "🍑", "🥑", "🥦", "🍰", "🍫"
+        ),
+        "🐶" to listOf(
+            "🐶", "🐕", "🐩", "🐺", "🦊", "🐱", "🦁", "🐯",
+            "🐴", "🦄", "🐮", "🐷", "🐻", "🐼", "🐨", "🐸",
+            "🐵", "🐔", "🐧", "🐦", "🦅", "🦉", "🐝", "🦋"
+        )
+    )
+
+    override fun onCreate() {
+        super.onCreate()
+        loadClipboardHistory()
+        clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboardManager?.addPrimaryClipChangedListener(clipListener)
+    }
+
+    override fun onDestroy() {
+        clipboardManager?.removePrimaryClipChangedListener(clipListener)
+        dotPopup?.dismiss()
+        super.onDestroy()
+    }
 
     override fun onCreateInputView(): View {
         rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#121212"))
-            setPadding(8, 12, 8, 16)
+            setBackgroundColor(Color.parseColor("#111111"))
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -81,21 +176,118 @@ class SlovakDeadKeyIme : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        currentEditorInfo = info
         pendingDeadKey = null
+        dotPopup?.dismiss()
+
         val caps = info?.inputType?.and(InputType.TYPE_TEXT_FLAG_CAP_SENTENCES) != 0
         if (caps && !isCapsLock) {
             isShifted = true
-            buildKeyboard()
         }
+        buildKeyboard()
     }
+
+    private fun getPrefs() = getSharedPreferences("keyboard_prefs", Context.MODE_PRIVATE)
 
     private fun buildKeyboard() {
         rootLayout.removeAllViews()
 
-        val rows = if (isSymbolMode) symbolRows else letterRows
-        val keyHeightPx = (48 * resources.displayMetrics.density).toInt()
+        val prefs = getPrefs()
+        val density = resources.displayMetrics.density
+        val keyHeightPx = (prefs.getInt("key_height_dp", 50) * density).toInt()
+        val gapPx = (prefs.getInt("key_gap_dp", 6) * density).toInt()
+        val radiusPx = prefs.getInt("key_radius_dp", 10) * density
 
-        for (row in rows) {
+        rootLayout.setPadding(gapPx, gapPx, gapPx, (gapPx * 1.5f).toInt())
+
+        // Horná funkčná lišta (Schránka, indikátor diakritiky, Nastavenia)
+        rootLayout.addView(buildTopToolbar(density, gapPx, radiusPx))
+
+        when (currentMode) {
+            PanelMode.LETTERS -> buildKeyRows(letterRows, keyHeightPx, gapPx, radiusPx)
+            PanelMode.SYMBOLS -> buildKeyRows(symbolRows, keyHeightPx, gapPx, radiusPx)
+            PanelMode.EMOJI -> buildEmojiPanel(keyHeightPx, gapPx, radiusPx)
+            PanelMode.CLIPBOARD -> buildClipboardPanel(keyHeightPx, gapPx, radiusPx)
+        }
+    }
+
+    private fun buildTopToolbar(density: Float, gapPx: Int, radiusPx: Float): View {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (38 * density).toInt()
+            ).apply {
+                setMargins(gapPx / 2, 0, gapPx / 2, gapPx)
+            }
+        }
+
+        val clipActive = currentMode == PanelMode.CLIPBOARD
+        val clipBtn = Button(this).apply {
+            text = if (clipActive) "⌨️ Klávesnica" else "📋 Schránka"
+            isAllCaps = false
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding((12 * density).toInt(), 0, (12 * density).toInt(), 0)
+            background = createKeyDrawable(
+                if (clipActive) "#2E5BFF" else "#232323",
+                "#3B6EFF",
+                radiusPx
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                currentMode = if (clipActive) PanelMode.LETTERS else PanelMode.CLIPBOARD
+                buildKeyboard()
+            }
+        }
+        bar.addView(clipBtn)
+
+        val statusText = TextView(this).apply {
+            text = if (pendingDeadKey != null) "Čaká znak pre: $pendingDeadKey" else ""
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#60A5FA"))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        bar.addView(statusText)
+
+        val settingsBtn = Button(this).apply {
+            text = "⚙️"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, 0)
+            background = createKeyDrawable("#232323", "#3A3A3A", radiusPx)
+            layoutParams = LinearLayout.LayoutParams(
+                (42 * density).toInt(),
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener {
+                val intent = Intent(this@SlovakDeadKeyIme, SettingsActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+            }
+        }
+        bar.addView(settingsBtn)
+
+        return bar
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildKeyRows(rows: List<List<String>>, keyHeightPx: Int, gapPx: Int, radiusPx: Float) {
+        val halfGap = gapPx / 2
+
+        for ((rowIndex, row) in rows.withIndex()) {
+            val isNumberRow = rowIndex == 0
+            val actualHeight = if (isNumberRow) (keyHeightPx * 0.82f).toInt() else keyHeightPx
+
             val rowLayout = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
@@ -103,41 +295,74 @@ class SlovakDeadKeyIme : InputMethodService() {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    setMargins(0, 4, 0, 4)
+                    setMargins(0, halfGap, 0, halfGap)
                 }
             }
 
             for (keyCode in row) {
                 val weight = when (keyCode) {
-                    "SPACE" -> 4.2f
-                    "SHIFT", "DEL", "123", "ABC", "ENTER" -> 1.4f
+                    "SPACE" -> 3.6f
+                    "SHIFT", "DEL", "123", "ABC", "ENTER" -> 1.35f
+                    "EMOJI" -> 1.15f
                     else -> 1.0f
+                }
+
+                val normalColor = when (keyCode) {
+                    "´", "ˇ", "^", "¨" -> "#2E5BFF"
+                    "ENTER" -> "#00A86B"
+                    "SHIFT" -> if (isShifted || isCapsLock) "#2E5BFF" else "#2A2A2A"
+                    "DEL", "123", "ABC", "EMOJI" -> "#2A2A2A"
+                    else -> if (isNumberRow) "#1A1A1A" else "#222222"
+                }
+
+                val pressedColor = when (keyCode) {
+                    "´", "ˇ", "^", "¨" -> "#5B7FFF"
+                    "ENTER" -> "#00D084"
+                    else -> "#444444"
                 }
 
                 val btn = Button(this).apply {
                     text = formatKeyLabel(keyCode)
                     isAllCaps = false
-                    textSize = if (keyCode in listOf("´", "ˇ", "^", "¨")) 22f else 17f
+                    textSize = when {
+                        keyCode in listOf("´", "ˇ", "^", "¨") -> 22f
+                        isNumberRow -> 15f
+                        else -> 18f
+                    }
                     typeface = Typeface.DEFAULT_BOLD
                     setTextColor(Color.WHITE)
                     setPadding(0, 0, 0, 0)
+                    background = createKeyDrawable(normalColor, pressedColor, radiusPx)
 
-                    setBackgroundColor(
-                        when (keyCode) {
-                            "´", "ˇ", "^", "¨" -> Color.parseColor("#2E5BFF")
-                            "ENTER" -> Color.parseColor("#00A86B")
-                            "SHIFT", "DEL", "123", "ABC" -> Color.parseColor("#2A2A2A")
-                            else -> Color.parseColor("#1E1E1E")
-                        }
-                    )
-
-                    layoutParams = LinearLayout.LayoutParams(0, keyHeightPx, weight).apply {
-                        setMargins(4, 0, 4, 0)
+                    layoutParams = LinearLayout.LayoutParams(0, actualHeight, weight).apply {
+                        setMargins(halfGap, 0, halfGap, 0)
                     }
 
-                    setOnClickListener {
-                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        handleKeyPress(keyCode)
+                    if (keyCode == "DEL") {
+                        setOnTouchListener { v, event ->
+                            when (event.action) {
+                                MotionEvent.ACTION_DOWN -> {
+                                    v.isPressed = true
+                                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                    performDelete()
+                                    isDeleting = true
+                                    repeatHandler.postDelayed(deleteRunnable, 380)
+                                    true
+                                }
+                                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                    v.isPressed = false
+                                    isDeleting = false
+                                    repeatHandler.removeCallbacks(deleteRunnable)
+                                    true
+                                }
+                                else -> false
+                            }
+                        }
+                    } else {
+                        setOnClickListener {
+                            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            handleKeyPress(keyCode)
+                        }
                     }
 
                     if (keyCode == "SHIFT") {
@@ -145,6 +370,14 @@ class SlovakDeadKeyIme : InputMethodService() {
                             isCapsLock = !isCapsLock
                             isShifted = isCapsLock
                             buildKeyboard()
+                            true
+                        }
+                    }
+
+                    if (keyCode == ".") {
+                        setOnLongClickListener { view ->
+                            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            showDotOptionsPopup(view, radiusPx)
                             true
                         }
                     }
@@ -163,6 +396,482 @@ class SlovakDeadKeyIme : InputMethodService() {
         }
     }
 
+    private fun showDotOptionsPopup(anchor: View, radiusPx: Float) {
+        dotPopup?.dismiss()
+        val density = resources.displayMetrics.density
+        val pad = (8 * density).toInt()
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(pad, pad, pad, pad)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#2E2E2E"))
+                cornerRadius = radiusPx
+                setStroke((1 * density).toInt(), Color.parseColor("#555555"))
+            }
+        }
+
+        for (symbol in listOf("?", "!")) {
+            val optionBtn = Button(this).apply {
+                text = symbol
+                textSize = 22f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.WHITE)
+                background = createKeyDrawable("#2E5BFF", "#5B7FFF", radiusPx)
+                layoutParams = LinearLayout.LayoutParams(
+                    (52 * density).toInt(),
+                    (48 * density).toInt()
+                ).apply {
+                    setMargins(pad / 2, 0, pad / 2, 0)
+                }
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    handleCharacterKey(symbol)
+                    dotPopup?.dismiss()
+                }
+            }
+            container.addView(optionBtn)
+        }
+
+        val popup = PopupWindow(
+            container,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            false
+        ).apply {
+            isOutsideTouchable = true
+            elevation = 12 * density
+        }
+
+        container.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+        val xOffset = (anchor.width - container.measuredWidth) / 2
+        val yOffset = -(anchor.height + container.measuredHeight + (8 * density).toInt())
+        popup.showAsDropDown(anchor, xOffset, yOffset)
+        dotPopup = popup
+    }
+
+    private fun buildEmojiPanel(keyHeightPx: Int, gapPx: Int, radiusPx: Float) {
+        val density = resources.displayMetrics.density
+        val totalHeight = (keyHeightPx * 4.6f).toInt()
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                totalHeight
+            )
+        }
+
+        // Lišta kategórií emoji
+        val catRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (40 * density).toInt()
+            ).apply {
+                setMargins(0, 0, 0, gapPx)
+            }
+        }
+
+        emojiCategories.forEachIndexed { index, (icon, _) ->
+            val selected = index == selectedEmojiCategory
+            val tabBtn = Button(this).apply {
+                text = icon
+                textSize = 18f
+                setPadding(0, 0, 0, 0)
+                background = createKeyDrawable(
+                    if (selected) "#2E5BFF" else "#222222",
+                    "#3B6EFF",
+                    radiusPx
+                )
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                    setMargins(gapPx / 2, 0, gapPx / 2, 0)
+                }
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    selectedEmojiCategory = index
+                    buildKeyboard()
+                }
+            }
+            catRow.addView(tabBtn)
+        }
+        panel.addView(catRow)
+
+        // Mriežka emotikonov
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+
+        val grid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val emojis = emojiCategories[selectedEmojiCategory].second
+        val cols = 8
+        for (chunk in emojis.chunked(cols)) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    (44 * density).toInt()
+                )
+            }
+            for (i in 0 until cols) {
+                val emoji = chunk.getOrNull(i)
+                val cell = Button(this).apply {
+                    text = emoji ?: ""
+                    textSize = 22f
+                    setPadding(0, 0, 0, 0)
+                    background = if (emoji != null) createKeyDrawable("#181818", "#333333", radiusPx) else null
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                        setMargins(2, 2, 2, 2)
+                    }
+                    if (emoji != null) {
+                        setOnClickListener {
+                            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            flushPendingDeadKey()
+                            currentInputConnection?.commitText(emoji, 1)
+                        }
+                    }
+                }
+                row.addView(cell)
+            }
+            grid.addView(row)
+        }
+        scroll.addView(grid)
+        panel.addView(scroll)
+
+        // Spodná lišta: návrat na ABC + Backspace
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (44 * density).toInt()
+            ).apply {
+                setMargins(0, gapPx, 0, 0)
+            }
+        }
+
+        val backBtn = Button(this).apply {
+            text = "ABC"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = createKeyDrawable("#2A2A2A", "#444444", radiusPx)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.5f).apply {
+                setMargins(gapPx / 2, 0, gapPx / 2, 0)
+            }
+            setOnClickListener {
+                currentMode = PanelMode.LETTERS
+                buildKeyboard()
+            }
+        }
+
+        val delBtn = Button(this).apply {
+            text = "⌫"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            background = createKeyDrawable("#2A2A2A", "#444444", radiusPx)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                setMargins(gapPx / 2, 0, gapPx / 2, 0)
+            }
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                performDelete()
+            }
+        }
+
+        bottomBar.addView(backBtn)
+        bottomBar.addView(delBtn)
+        panel.addView(bottomBar)
+
+        rootLayout.addView(panel)
+    }
+
+    private fun buildClipboardPanel(keyHeightPx: Int, gapPx: Int, radiusPx: Float) {
+        val density = resources.displayMetrics.density
+        val totalHeight = (keyHeightPx * 4.8f).toInt()
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                totalHeight
+            )
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(gapPx / 2, 0, gapPx / 2, gapPx)
+        }
+
+        // 1. Sekcia: Posledný screenshot
+        val latestShot = queryLatestScreenshot()
+        if (latestShot != null) {
+            val (shotId, shotMime) = latestShot
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding((10 * density).toInt(), (10 * density).toInt(), (10 * density).toInt(), (10 * density).toInt())
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#1D283A"))
+                    cornerRadius = radiusPx
+                    setStroke((1 * density).toInt(), Color.parseColor("#2E5BFF"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    setMargins(0, 0, 0, gapPx)
+                }
+            }
+
+            val thumb = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = LinearLayout.LayoutParams(
+                    (56 * density).toInt(),
+                    (56 * density).toInt()
+                )
+                try {
+                    val mediaUri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, shotId)
+                    contentResolver.openInputStream(mediaUri)?.use { stream ->
+                        val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+                        setImageBitmap(BitmapFactory.decodeStream(stream, null, opts))
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            card.addView(thumb)
+
+            val infoCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding((12 * density).toInt(), 0, (8 * density).toInt(), 0)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            val shotTitle = TextView(this).apply {
+                text = "Posledný screenshot"
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.WHITE)
+            }
+            val shotSub = TextView(this).apply {
+                text = "Vloží obrázok priamo ako prílohu"
+                textSize = 12f
+                setTextColor(Color.parseColor("#93C5FD"))
+            }
+            infoCol.addView(shotTitle)
+            infoCol.addView(shotSub)
+            card.addView(infoCol)
+
+            val attachBtn = Button(this).apply {
+                text = "Vložiť"
+                isAllCaps = false
+                textSize = 14f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.WHITE)
+                background = createKeyDrawable("#2E5BFF", "#5B7FFF", radiusPx)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    (40 * density).toInt()
+                )
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    commitScreenshotImage(shotId, shotMime)
+                }
+            }
+            card.addView(attachBtn)
+            container.addView(card)
+        } else if (!hasMediaPermission()) {
+            val warnBtn = Button(this).apply {
+                text = "⚠️ Povoliť prístup k screenshotom v nastaveniach"
+                isAllCaps = false
+                textSize = 13f
+                setTextColor(Color.parseColor("#FDE047"))
+                background = createKeyDrawable("#262216", "#3A3320", radiusPx)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    (44 * density).toInt()
+                ).apply {
+                    setMargins(0, 0, 0, gapPx)
+                }
+                setOnClickListener {
+                    val intent = Intent(this@SlovakDeadKeyIme, SettingsActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                }
+            }
+            container.addView(warnBtn)
+        }
+
+        // 2. Sekcia: Posledných 30 skopírovaných textov
+        if (clipboardHistory.isEmpty()) {
+            val emptyText = TextView(this).apply {
+                text = "Schránka je zatiaľ prázdna. Skopíruj ľubovoľný text a uloží sa sem."
+                textSize = 14f
+                setTextColor(Color.parseColor("#888888"))
+                gravity = Gravity.CENTER
+                setPadding(0, (24 * density).toInt(), 0, (24 * density).toInt())
+            }
+            container.addView(emptyText)
+        } else {
+            for (item in clipboardHistory) {
+                val itemBtn = Button(this).apply {
+                    text = item
+                    isAllCaps = false
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    textSize = 14f
+                    setTextColor(Color.WHITE)
+                    setPadding((14 * density).toInt(), (10 * density).toInt(), (14 * density).toInt(), (10 * density).toInt())
+                    background = createKeyDrawable("#202020", "#353535", radiusPx)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        setMargins(0, 0, 0, gapPx / 2)
+                    }
+                    setOnClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        flushPendingDeadKey()
+                        currentInputConnection?.commitText(item, 1)
+                        currentMode = PanelMode.LETTERS
+                        buildKeyboard()
+                    }
+                }
+                container.addView(itemBtn)
+            }
+        }
+
+        scroll.addView(container)
+        rootLayout.addView(scroll)
+    }
+
+    private fun hasMediaPermission(): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_IMAGES
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun queryLatestScreenshot(): Pair<Long, String>? {
+        if (!hasMediaPermission()) return null
+        val projection = arrayOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.MIME_TYPE,
+            MediaStore.Images.Media.DISPLAY_NAME
+        )
+        val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? OR ${MediaStore.Images.Media.DISPLAY_NAME} LIKE ?"
+        } else {
+            "${MediaStore.Images.Media.DATA} LIKE ? OR ${MediaStore.Images.Media.DISPLAY_NAME} LIKE ?"
+        }
+        val args = arrayOf("%Screenshot%", "%Screenshot%")
+        val sort = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+
+        try {
+            contentResolver.query(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                args,
+                sort
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(0)
+                    val mime = cursor.getString(1) ?: "image/png"
+                    return id to mime
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return null
+    }
+
+    private fun commitScreenshotImage(imageId: Long, mimeType: String) {
+        val ic = currentInputConnection ?: return
+        val editorInfo = currentEditorInfo ?: return
+
+        val contentUri = Uri.parse("content://sk.tvoja.klavesnica.screenshots/$imageId")
+        val supportedMimes = editorInfo.contentMimeTypes ?: emptyArray()
+        val acceptsImage = supportedMimes.any {
+            ClipDescription.compareMimeTypes(it, mimeType) || ClipDescription.compareMimeTypes(it, "image/*")
+        }
+
+        if (!acceptsImage) {
+            Toast.makeText(this, "Toto textové pole nepodporuje vkladanie obrázkov", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val description = ClipDescription("Screenshot", arrayOf(mimeType))
+        val inputContentInfo = InputContentInfo(contentUri, description, null)
+        val flags = InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION
+
+        val success = ic.commitContent(inputContentInfo, flags, null)
+        if (success) {
+            currentMode = PanelMode.LETTERS
+            buildKeyboard()
+        } else {
+            Toast.makeText(this, "Nepodarilo sa vložiť screenshot", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun addClipToHistory(text: String) {
+        clipboardHistory.remove(text)
+        clipboardHistory.add(0, text)
+        while (clipboardHistory.size > 30) {
+            clipboardHistory.removeAt(clipboardHistory.lastIndex)
+        }
+        val arr = JSONArray()
+        clipboardHistory.forEach { arr.put(it) }
+        getPrefs().edit().putString("clipboard_history_json", arr.toString()).apply()
+    }
+
+    private fun loadClipboardHistory() {
+        clipboardHistory.clear()
+        val raw = getPrefs().getString("clipboard_history_json", null) ?: return
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                clipboardHistory.add(arr.getString(i))
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private val deleteRunnable = object : Runnable {
+        override fun run() {
+            if (isDeleting) {
+                performDelete()
+                repeatHandler.postDelayed(this, 65)
+            }
+        }
+    }
+
+    private fun performDelete() {
+        val ic = currentInputConnection ?: return
+        if (pendingDeadKey != null) {
+            pendingDeadKey = null
+            ic.finishComposingText()
+            ic.deleteSurroundingText(1, 0)
+            buildKeyboard()
+        } else {
+            val selected = ic.getSelectedText(0)
+            if (selected.isNullOrEmpty()) {
+                ic.deleteSurroundingText(1, 0)
+            } else {
+                ic.commitText("", 1)
+            }
+        }
+    }
+
     private fun handleKeyPress(key: String) {
         val ic = currentInputConnection ?: return
 
@@ -176,24 +885,20 @@ class SlovakDeadKeyIme : InputMethodService() {
                 }
                 buildKeyboard()
             }
-            "123", "ABC" -> {
-                isSymbolMode = !isSymbolMode
+            "123" -> {
+                currentMode = PanelMode.SYMBOLS
                 pendingDeadKey = null
                 buildKeyboard()
             }
-            "DEL" -> {
-                if (pendingDeadKey != null) {
-                    pendingDeadKey = null
-                    ic.finishComposingText()
-                    ic.deleteSurroundingText(1, 0)
-                } else {
-                    val selected = ic.getSelectedText(0)
-                    if (selected.isNullOrEmpty()) {
-                        ic.deleteSurroundingText(1, 0)
-                    } else {
-                        ic.commitText("", 1)
-                    }
-                }
+            "ABC" -> {
+                currentMode = PanelMode.LETTERS
+                pendingDeadKey = null
+                buildKeyboard()
+            }
+            "EMOJI" -> {
+                currentMode = PanelMode.EMOJI
+                flushPendingDeadKey()
+                buildKeyboard()
             }
             "SPACE" -> {
                 flushPendingDeadKey()
@@ -219,12 +924,14 @@ class SlovakDeadKeyIme : InputMethodService() {
             ic.deleteSurroundingText(1, 0)
             ic.commitText(transformed, 1)
             pendingDeadKey = null
+            buildKeyboard()
             return
         }
 
         flushPendingDeadKey()
         pendingDeadKey = diacritic
         ic.setComposingText(diacritic, 1)
+        buildKeyboard()
     }
 
     private fun handleCharacterKey(rawKey: String) {
@@ -240,6 +947,7 @@ class SlovakDeadKeyIme : InputMethodService() {
                 ic.commitText(pendingDeadKey + charToType, 1)
             }
             pendingDeadKey = null
+            buildKeyboard()
         } else {
             ic.commitText(charToType, 1)
         }
@@ -268,8 +976,24 @@ class SlovakDeadKeyIme : InputMethodService() {
     private fun formatKeyLabel(key: String): String = when (key) {
         "SHIFT" -> if (isCapsLock) "⇪" else "⇧"
         "DEL" -> "⌫"
+        "EMOJI" -> "😀"
         "SPACE" -> "Medzerník"
         "ENTER" -> "↵"
         else -> if ((isShifted || isCapsLock) && key.length == 1) key.uppercase() else key
+    }
+
+    private fun createKeyDrawable(normalHex: String, pressedHex: String, radiusPx: Float): StateListDrawable {
+        val normal = GradientDrawable().apply {
+            setColor(Color.parseColor(normalHex))
+            cornerRadius = radiusPx
+        }
+        val pressed = GradientDrawable().apply {
+            setColor(Color.parseColor(pressedHex))
+            cornerRadius = radiusPx
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressed)
+            addState(intArrayOf(), normal)
+        }
     }
 }
