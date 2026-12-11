@@ -17,6 +17,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 
@@ -41,7 +42,7 @@ class SettingsActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "Moja SK Klávesnica v3.0"
+            text = "Moja SK Klávesnica v3.2"
             textSize = 24f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -49,12 +50,44 @@ class SettingsActivity : Activity() {
         root.addView(title)
 
         val subtitle = TextView(this).apply {
-            text = "Nastavenie rozmerov, odozvy dlhého stlačenia a screenshotov"
+            text = "Nastavenie rozmerov, gest, inteligentnej interpunkcie a screenshotov"
             textSize = 14f
             setTextColor(Color.parseColor("#AAAAAA"))
             setPadding(0, (4 * density).toInt(), 0, (20 * density).toInt())
         }
         root.addView(subtitle)
+
+        val smartCard = createCard(density)
+        val smartTitle = TextView(this).apply {
+            text = "Inteligentné funkcie a gestá"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, (10 * density).toInt())
+        }
+        smartCard.addView(smartTitle)
+
+        addSwitchControl(
+            container = smartCard,
+            title = "Automatická medzera po interpunkcii",
+            subtitle = "Pridá medzeru po . , ? ! a spojí ... ??? !!! bez medzier",
+            checked = prefs.getBoolean("auto_space_punctuation", true),
+            density = density
+        ) { isChecked ->
+            prefs.edit().putBoolean("auto_space_punctuation", isChecked).apply()
+        }
+
+        addSwitchControl(
+            container = smartCard,
+            title = "Diakritika potiahnutím hore (Swipe)",
+            subtitle = "Potiahnutím prsta hore po klávese napíše SK znak (o → ó, a → á, l → ľ...)",
+            checked = prefs.getBoolean("swipe_up_diacritics", true),
+            density = density
+        ) { isChecked ->
+            prefs.edit().putBoolean("swipe_up_diacritics", isChecked).apply()
+        }
+
+        root.addView(smartCard)
 
         val permCard = createCard(density)
         val permTitle = TextView(this).apply {
@@ -217,6 +250,55 @@ class SettingsActivity : Activity() {
                 setMargins(0, (6 * density).toInt(), 0, (6 * density).toInt())
             }
         }
+    }
+
+    private fun addSwitchControl(
+        container: LinearLayout,
+        title: String,
+        subtitle: String,
+        checked: Boolean,
+        density: Float,
+        onToggle: (Boolean) -> Unit
+    ) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (8 * density).toInt(), 0, (10 * density).toInt())
+        }
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, (12 * density).toInt(), 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val titleView = TextView(this).apply {
+            text = title
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        }
+
+        val subView = TextView(this).apply {
+            text = subtitle
+            textSize = 12f
+            setTextColor(Color.parseColor("#AAAAAA"))
+            setPadding(0, (2 * density).toInt(), 0, 0)
+        }
+
+        textCol.addView(titleView)
+        textCol.addView(subView)
+
+        val sw = Switch(this).apply {
+            isChecked = checked
+            setOnCheckedChangeListener { _, isChecked ->
+                onToggle(isChecked)
+            }
+        }
+
+        row.addView(textCol)
+        row.addView(sw)
+        container.addView(row)
     }
 
     private fun addSliderControl(
