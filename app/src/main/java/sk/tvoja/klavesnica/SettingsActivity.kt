@@ -49,7 +49,7 @@ class SettingsActivity : Activity() {
         root.addView(title)
 
         val subtitle = TextView(this).apply {
-            text = "Nastavenie rozmerov, medzier a prístupu k screenshotom"
+            text = "Nastavenie rozmerov, odozvy dlhého stlačenia a screenshotov"
             textSize = 14f
             setTextColor(Color.parseColor("#AAAAAA"))
             setPadding(0, (4 * density).toInt(), 0, (20 * density).toInt())
@@ -92,6 +92,18 @@ class SettingsActivity : Activity() {
 
         // Karta s posuvníkmi
         val sizeCard = createCard(density)
+
+        addSliderControl(
+            container = sizeCard,
+            label = "Čas pre dlhé stlačenie (alternatívy)",
+            unit = "ms",
+            min = 120,
+            max = 250,
+            current = prefs.getInt("long_press_ms", 170),
+            density = density
+        ) { value ->
+            prefs.edit().putInt("long_press_ms", value).apply()
+        }
 
         addSliderControl(
             container = sizeCard,
