@@ -381,7 +381,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             val chip = Button(this).apply {
                 text = word
                 isAllCaps = false
-                singleLine = true
+                maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 textSize = 13f
                 typeface = if (index == 0) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
