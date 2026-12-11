@@ -84,6 +84,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
     private var cachedSpellSuggestions = true
     private var cachedAutoCorrectSpace = false
     private var cachedKeyPreviewPopup = true
+    private var cachedShowDeadKeys = false
     private var swipeThresholdPx = 56f
 
     private var lastAutoSpaceAfterSentencePunct = false
@@ -93,9 +94,11 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
     // Sledovanie opráv a návrhov slov (vstavaný offline SK slovník + systémový fallback)
     private lateinit var typoEngine: SlovakTypoEngine
     private var spellCheckerSession: SpellCheckerSession? = null
+    private var currentWordForSuggestions: String = ""
     private var currentSuggestions = listOf<String>()
     private var lastAutoCorrectedOriginal: String? = null
     private var lastAutoCorrectedReplacement: String? = null
+    private var suppressedAutoCorrectWord: String? = null
 
     private lateinit var rootLayout: LinearLayout
     private var keyGridContainer: LinearLayout? = null
@@ -186,7 +189,15 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         "." to listOf("?", "!")
     )
 
-    private val letterRows = listOf(
+    private val letterRowsCompact = listOf(
+        listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
+        listOf("q", "w", "e", "r", "t", "z", "u", "i", "o", "p"),
+        listOf("a", "s", "d", "f", "g", "h", "j", "k", "l"),
+        listOf("SHIFT", "y", "x", "c", "v", "b", "n", "m", "DEL"),
+        listOf("123", ",", "EMOJI", "SPACE", ".", "ENTER")
+    )
+
+    private val letterRowsWithDeadKeys = listOf(
         listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
         listOf("q", "w", "e", "r", "t", "z", "u", "i", "o", "p"),
         listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "´"),
@@ -286,6 +297,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         lastAutoSpaceAfterSentencePunct = false
         lastAutoCorrectedOriginal = null
         lastAutoCorrectedReplacement = null
+        suppressedAutoCorrectWord = null
         clearSuggestions()
         clearAllPointers()
         altPopup?.dismiss()
@@ -330,6 +342,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         cachedSpellSuggestions = prefs.getBoolean("spell_suggestions", true)
         cachedAutoCorrectSpace = prefs.getBoolean("auto_correct_space", false)
         cachedKeyPreviewPopup = prefs.getBoolean("key_preview_popup", true)
+        cachedShowDeadKeys = prefs.getBoolean("show_dead_keys", false)
         swipeThresholdPx = 28f * density
 
         rootLayout.setPadding(gapPx, gapPx, gapPx, (gapPx * 1.5f).toInt())
@@ -337,7 +350,10 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         rootLayout.addView(buildTopToolbar(density, gapPx, cachedRadiusPx))
 
         when (currentMode) {
-            PanelMode.LETTERS -> buildMultiTouchKeyGrid(letterRows, keyHeightPx, gapPx, cachedRadiusPx)
+            PanelMode.LETTERS -> {
+                val activeLetterRows = if (cachedShowDeadKeys) letterRowsWithDeadKeys else letterRowsCompact
+                buildMultiTouchKeyGrid(activeLetterRows, keyHeightPx, gapPx, cachedRadiusPx)
+            }
             PanelMode.SYMBOLS -> buildMultiTouchKeyGrid(symbolRows, keyHeightPx, gapPx, cachedRadiusPx)
             PanelMode.EMOJI -> buildEmojiPanel(keyHeightPx, gapPx, cachedRadiusPx)
             PanelMode.CLIPBOARD -> buildClipboardPanel(keyHeightPx, gapPx, cachedRadiusPx)
@@ -379,21 +395,66 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         suggBox.removeAllViews()
         val density = resources.displayMetrics.density
 
-        currentSuggestions.take(3).forEachIndexed { index, word ->
+        val rawTyped = currentWordForSuggestions
+        val showOriginalOption = rawTyped.length >= 2 &&
+            currentSuggestions.none { it.equals(rawTyped, ignoreCase = false) }
+
+        data class ChipItem(
+            val label: String,
+            val commitWord: String,
+            val isVerbatimOriginal: Boolean,
+            val isPrimaryAutoCorrect: Boolean
+        )
+
+        val displayChips = mutableListOf<ChipItem>()
+        if (showOriginalOption) {
+            displayChips.add(
+                ChipItem(
+                    label = "\"$rawTyped\"",
+                    commitWord = rawTyped,
+                    isVerbatimOriginal = true,
+                    isPrimaryAutoCorrect = false
+                )
+            )
+            currentSuggestions.take(2).forEachIndexed { idx, w ->
+                displayChips.add(
+                    ChipItem(
+                        label = w,
+                        commitWord = w,
+                        isVerbatimOriginal = false,
+                        isPrimaryAutoCorrect = (idx == 0 && suppressedAutoCorrectWord != rawTyped)
+                    )
+                )
+            }
+        } else {
+            currentSuggestions.take(3).forEachIndexed { idx, w ->
+                displayChips.add(
+                    ChipItem(
+                        label = w,
+                        commitWord = w,
+                        isVerbatimOriginal = false,
+                        isPrimaryAutoCorrect = (idx == 0 && suppressedAutoCorrectWord != rawTyped)
+                    )
+                )
+            }
+        }
+
+        for (item in displayChips) {
+            val bgHex = when {
+                item.isVerbatimOriginal -> "#262626"
+                item.isPrimaryAutoCorrect -> "#1E3A8A"
+                else -> "#222222"
+            }
             val chip = Button(this).apply {
-                text = word
+                text = item.label
                 isAllCaps = false
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 textSize = 13f
-                typeface = if (index == 0) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-                setTextColor(Color.WHITE)
-                setPadding((8 * density).toInt(), 0, (8 * density).toInt(), 0)
-                background = createKeyDrawable(
-                    if (index == 0) "#1E3A8A" else "#222222",
-                    "#3B6EFF",
-                    cachedRadiusPx
-                )
+                typeface = if (item.isPrimaryAutoCorrect || item.isVerbatimOriginal) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                setTextColor(if (item.isVerbatimOriginal) Color.parseColor("#93C5FD") else Color.WHITE)
+                setPadding((6 * density).toInt(), 0, (6 * density).toInt(), 0)
+                background = createKeyDrawable(bgHex, "#3B6EFF", cachedRadiusPx)
                 layoutParams = LinearLayout.LayoutParams(
                     0,
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -403,7 +464,11 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                 }
                 setOnClickListener {
                     performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    applySuggestionWord(word)
+                    if (item.isVerbatimOriginal) {
+                        keepVerbatimOriginalWord(item.commitWord)
+                    } else {
+                        applySuggestionWord(item.commitWord)
+                    }
                 }
             }
             suggBox.addView(chip)
@@ -969,7 +1034,12 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         flushPendingDeadKey()
 
         val currentWord = getCurrentWordBeforeCursor(ic)
+        val isSuppressed = (suppressedAutoCorrectWord != null && suppressedAutoCorrectWord == currentWord)
+        val alreadyKnown = typoEngine.isKnownWord(currentWord)
+
         if (cachedAutoCorrectSpace &&
+            !isSuppressed &&
+            !alreadyKnown &&
             currentWord.length >= 2 &&
             currentSuggestions.isNotEmpty()
         ) {
@@ -980,6 +1050,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                 ic.commitText("$matchedCase ", 1)
                 lastAutoCorrectedOriginal = currentWord
                 lastAutoCorrectedReplacement = matchedCase
+                suppressedAutoCorrectWord = null
                 clearSuggestions()
                 return
             }
@@ -990,7 +1061,27 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         }
         lastAutoCorrectedOriginal = null
         lastAutoCorrectedReplacement = null
+        suppressedAutoCorrectWord = null
         ic.commitText(" ", 1)
+        clearSuggestions()
+    }
+
+    private fun keepVerbatimOriginalWord(word: String) {
+        val ic = currentInputConnection ?: return
+        val currentWord = getCurrentWordBeforeCursor(ic)
+        if (currentWord.isNotEmpty()) {
+            ic.commitText(" ", 1)
+            if (currentWord.length >= 2) {
+                typoEngine.learnWord(currentWord)
+            }
+            if (isShifted && !isCapsLock) {
+                isShifted = false
+                updateShiftVisuals()
+            }
+        }
+        lastAutoCorrectedOriginal = null
+        lastAutoCorrectedReplacement = null
+        suppressedAutoCorrectWord = null
         clearSuggestions()
     }
 
@@ -1023,6 +1114,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             clearSuggestions()
             return
         }
+        currentWordForSuggestions = word
 
         // 1. Okamžitý offline slovenský slovník s QWERTZ blízkosťou klávesov
         val localSuggestions = typoEngine.getSuggestions(word, 3)
@@ -1046,6 +1138,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
     }
 
     private fun clearSuggestions() {
+        currentWordForSuggestions = ""
         if (currentSuggestions.isNotEmpty()) {
             currentSuggestions = emptyList()
             handler.post { updateStatusIndicator() }
@@ -1082,6 +1175,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             val s = first.getSuggestionAt(i)
             if (!s.isNullOrBlank()) list.add(s)
         }
+        currentInputConnection?.let { currentWordForSuggestions = getCurrentWordBeforeCursor(it) }
         currentSuggestions = list
         handler.post { updateStatusIndicator() }
     }
@@ -1103,6 +1197,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             val s = suggInfo.getSuggestionAt(i)
             if (!s.isNullOrBlank()) list.add(s)
         }
+        currentInputConnection?.let { currentWordForSuggestions = getCurrentWordBeforeCursor(it) }
         currentSuggestions = list
         handler.post { updateStatusIndicator() }
     }
@@ -1357,7 +1452,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         val ic = currentInputConnection ?: return
         lastAutoSpaceAfterSentencePunct = false
 
-        // Ak sme práve automaticky opravili slovo medzerníkom, prvý Backspace vráti pôvodné slovo
+        // Ak sme práve automaticky opravili slovo medzerníkom, prvý Backspace vráti pôvodné slovo a zablokuje opätovnú auto-opravu
         val orig = lastAutoCorrectedOriginal
         val repl = lastAutoCorrectedReplacement
         if (orig != null && repl != null) {
@@ -1368,12 +1463,14 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                 ic.commitText(orig, 1)
                 lastAutoCorrectedOriginal = null
                 lastAutoCorrectedReplacement = null
+                suppressedAutoCorrectWord = orig
                 requestSpellCheckForCurrentWord()
                 return
             }
         }
         lastAutoCorrectedOriginal = null
         lastAutoCorrectedReplacement = null
+        suppressedAutoCorrectWord = null
 
         if (pendingDeadKey != null) {
             pendingDeadKey = null

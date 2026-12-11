@@ -42,7 +42,7 @@ class SettingsActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "Moja SK Klávesnica v3.4"
+            text = "Moja SK Klávesnica v3.5"
             textSize = 24f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -80,11 +80,21 @@ class SettingsActivity : Activity() {
         addSwitchControl(
             container = smartCard,
             title = "Automatická oprava medzerníkom",
-            subtitle = "Pri preklepe automaticky nahradí slovo prvým návrhom (Backspace vráti pôvodné)",
+            subtitle = "Nahradí preklep modrým návrhom (ťuknutie na \"pôvodné\" v lište alebo Backspace ponechá tvoje slovo)",
             checked = prefs.getBoolean("auto_correct_space", false),
             density = density
         ) { isChecked ->
             prefs.edit().putBoolean("auto_correct_space", isChecked).apply()
+        }
+
+        addSwitchControl(
+            container = smartCard,
+            title = "Klávesy dĺžeň (´) a mäkčeň (ˇ) na klávesnici",
+            subtitle = "Vypnuté = širšie písmená (diakritiku zadávaš swajpom hore alebo z návrhov)",
+            checked = prefs.getBoolean("show_dead_keys", false),
+            density = density
+        ) { isChecked ->
+            prefs.edit().putBoolean("show_dead_keys", isChecked).apply()
         }
 
         addSwitchControl(

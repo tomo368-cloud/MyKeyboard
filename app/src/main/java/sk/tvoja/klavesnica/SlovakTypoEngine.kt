@@ -59,7 +59,7 @@ class SlovakTypoEngine(context: Context) {
 
     fun isKnownWord(rawWord: String): Boolean {
         val w = rawWord.lowercase()
-        return baseWords.contains(w) || (userWords[w] ?: 0) >= 2
+        return baseWords.contains(w) || (userWords[w] ?: 0) >= 1
     }
 
     fun getSuggestions(rawInput: String, maxResults: Int = 3): List<String> {
