@@ -45,18 +45,39 @@ class SlovakDeadKeyIme : InputMethodService() {
 
     private enum class PanelMode { LETTERS, SYMBOLS, EMOJI, CLIPBOARD }
 
+    private data class KeyEntry(
+        val code: String,
+        val button: Button,
+        val supportsLongPress: Boolean
+    )
+
+    private data class PointerState(
+        val pointerId: Int,
+        var keyEntry: KeyEntry,
+        var committedOnDown: Boolean = false,
+        var longPressTriggered: Boolean = false,
+        var longPressRunnable: Runnable? = null,
+        var popupButtons: List<Pair<String, Button>> = emptyList()
+    )
+
     private var currentMode = PanelMode.LETTERS
     private var isShifted = false
     private var isCapsLock = false
     private var pendingDeadKey: String? = null
     private var selectedEmojiCategory = 0
+    private var cachedLongPressMs = 170L
+    private var cachedRadiusPx = 20f
 
     private lateinit var rootLayout: LinearLayout
+    private var keyGridContainer: LinearLayout? = null
     private var currentEditorInfo: EditorInfo? = null
     private var altPopup: PopupWindow? = null
     private var statusTextView: TextView? = null
     private var shiftButtonRef: Button? = null
+
     private val charButtons = mutableListOf<Pair<String, Button>>()
+    private val activeKeyEntries = mutableListOf<KeyEntry>()
+    private val activePointers = mutableMapOf<Int, PointerState>()
 
     private val handler = Handler(Looper.getMainLooper())
     private var isDeleting = false
@@ -176,6 +197,7 @@ class SlovakDeadKeyIme : InputMethodService() {
 
     override fun onDestroy() {
         clipboardManager?.removePrimaryClipChangedListener(clipListener)
+        clearAllPointers()
         altPopup?.dismiss()
         super.onDestroy()
     }
@@ -197,6 +219,7 @@ class SlovakDeadKeyIme : InputMethodService() {
         super.onStartInputView(info, restarting)
         currentEditorInfo = info
         pendingDeadKey = null
+        clearAllPointers()
         altPopup?.dismiss()
 
         val caps = info?.inputType?.and(InputType.TYPE_TEXT_FLAG_CAP_SENTENCES) != 0
@@ -208,40 +231,51 @@ class SlovakDeadKeyIme : InputMethodService() {
 
     private fun getPrefs() = getSharedPreferences("keyboard_prefs", Context.MODE_PRIVATE)
 
+    private fun clearAllPointers() {
+        for (state in activePointers.values) {
+            state.longPressRunnable?.let { handler.removeCallbacks(it) }
+            state.keyEntry.button.isPressed = false
+        }
+        activePointers.clear()
+        isDeleting = false
+        handler.removeCallbacks(deleteRunnable)
+    }
+
     private fun buildKeyboard() {
+        clearAllPointers()
         rootLayout.removeAllViews()
         charButtons.clear()
+        activeKeyEntries.clear()
         shiftButtonRef = null
+        keyGridContainer = null
 
         val prefs = getPrefs()
         val density = resources.displayMetrics.density
         val keyHeightPx = (prefs.getInt("key_height_dp", 50) * density).toInt()
         val gapPx = (prefs.getInt("key_gap_dp", 6) * density).toInt()
-        val radiusPx = prefs.getInt("key_radius_dp", 10) * density
+        cachedRadiusPx = prefs.getInt("key_radius_dp", 10) * density
+        cachedLongPressMs = prefs.getInt("long_press_ms", 170).toLong()
 
         rootLayout.setPadding(gapPx, gapPx, gapPx, (gapPx * 1.5f).toInt())
 
-        rootLayout.addView(buildTopToolbar(density, gapPx, radiusPx))
+        rootLayout.addView(buildTopToolbar(density, gapPx, cachedRadiusPx))
 
         when (currentMode) {
-            PanelMode.LETTERS -> buildKeyRows(letterRows, keyHeightPx, gapPx, radiusPx)
-            PanelMode.SYMBOLS -> buildKeyRows(symbolRows, keyHeightPx, gapPx, radiusPx)
-            PanelMode.EMOJI -> buildEmojiPanel(keyHeightPx, gapPx, radiusPx)
-            PanelMode.CLIPBOARD -> buildClipboardPanel(keyHeightPx, gapPx, radiusPx)
+            PanelMode.LETTERS -> buildMultiTouchKeyGrid(letterRows, keyHeightPx, gapPx, cachedRadiusPx)
+            PanelMode.SYMBOLS -> buildMultiTouchKeyGrid(symbolRows, keyHeightPx, gapPx, cachedRadiusPx)
+            PanelMode.EMOJI -> buildEmojiPanel(keyHeightPx, gapPx, cachedRadiusPx)
+            PanelMode.CLIPBOARD -> buildClipboardPanel(keyHeightPx, gapPx, cachedRadiusPx)
         }
     }
 
     private fun updateShiftVisuals() {
-        val prefs = getPrefs()
-        val radiusPx = prefs.getInt("key_radius_dp", 10) * resources.displayMetrics.density
-
         for ((rawKey, btn) in charButtons) {
             btn.text = formatKeyLabel(rawKey)
         }
         shiftButtonRef?.let { btn ->
             btn.text = formatKeyLabel("SHIFT")
             val bgHex = if (isShifted || isCapsLock) "#2E5BFF" else "#2A2A2A"
-            btn.background = createKeyDrawable(bgHex, "#444444", radiusPx)
+            btn.background = createKeyDrawable(bgHex, "#444444", cachedRadiusPx)
         }
     }
 
@@ -320,9 +354,25 @@ class SlovakDeadKeyIme : InputMethodService() {
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun buildKeyRows(rows: List<List<String>>, keyHeightPx: Int, gapPx: Int, radiusPx: Float) {
+    private fun buildMultiTouchKeyGrid(rows: List<List<String>>, keyHeightPx: Int, gapPx: Int, radiusPx: Float) {
         val density = resources.displayMetrics.density
         val halfGap = gapPx / 2
+
+        val gridContainer = object : LinearLayout(this) {
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean = true
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                handleGridTouchEvent(this, event)
+                return true
+            }
+        }.apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        keyGridContainer = gridContainer
 
         for ((rowIndex, row) in rows.withIndex()) {
             val isNumberRow = rowIndex == 0
@@ -370,6 +420,8 @@ class SlovakDeadKeyIme : InputMethodService() {
                     includeFontPadding = false
                     minWidth = 0
                     minHeight = 0
+                    isClickable = false
+                    isFocusable = false
                     gravity = Gravity.CENTER
 
                     textSize = when {
@@ -392,201 +444,251 @@ class SlovakDeadKeyIme : InputMethodService() {
                     layoutParams = LinearLayout.LayoutParams(0, actualHeight, weight).apply {
                         setMargins(halfGap, 0, halfGap, 0)
                     }
-
-                    if (keyCode.length == 1 && keyCode[0].isLetter()) {
-                        charButtons.add(keyCode to this)
-                    }
-                    if (keyCode == "SHIFT") {
-                        shiftButtonRef = this
-                    }
-
-                    when (keyCode) {
-                        "DEL" -> {
-                            setOnTouchListener { v, event ->
-                                when (event.action) {
-                                    MotionEvent.ACTION_DOWN -> {
-                                        v.isPressed = true
-                                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                                        performDelete()
-                                        isDeleting = true
-                                        handler.postDelayed(deleteRunnable, 340)
-                                        true
-                                    }
-                                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                        v.isPressed = false
-                                        isDeleting = false
-                                        handler.removeCallbacks(deleteRunnable)
-                                        true
-                                    }
-                                    else -> false
-                                }
-                            }
-                        }
-
-                        "SHIFT" -> {
-                            var longHandled = false
-                            val shiftLongRunnable = Runnable {
-                                longHandled = true
-                                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                                isCapsLock = !isCapsLock
-                                isShifted = isCapsLock
-                                updateShiftVisuals()
-                            }
-                            setOnTouchListener { v, event ->
-                                when (event.action) {
-                                    MotionEvent.ACTION_DOWN -> {
-                                        v.isPressed = true
-                                        longHandled = false
-                                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                                        handler.postDelayed(shiftLongRunnable, 280)
-                                        true
-                                    }
-                                    MotionEvent.ACTION_UP -> {
-                                        v.isPressed = false
-                                        handler.removeCallbacks(shiftLongRunnable)
-                                        if (!longHandled) {
-                                            if (isCapsLock) {
-                                                isCapsLock = false
-                                                isShifted = false
-                                            } else {
-                                                isShifted = !isShifted
-                                            }
-                                            updateShiftVisuals()
-                                        }
-                                        true
-                                    }
-                                    MotionEvent.ACTION_CANCEL -> {
-                                        v.isPressed = false
-                                        handler.removeCallbacks(shiftLongRunnable)
-                                        true
-                                    }
-                                    else -> false
-                                }
-                            }
-                        }
-
-                        "SPACE" -> {
-                            var spaceLongHandled = false
-                            val spaceLongRunnable = Runnable {
-                                spaceLongHandled = true
-                                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                                imm.showInputMethodPicker()
-                            }
-                            setOnTouchListener { v, event ->
-                                when (event.action) {
-                                    MotionEvent.ACTION_DOWN -> {
-                                        v.isPressed = true
-                                        spaceLongHandled = false
-                                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                                        handler.postDelayed(spaceLongRunnable, 350)
-                                        true
-                                    }
-                                    MotionEvent.ACTION_UP -> {
-                                        v.isPressed = false
-                                        handler.removeCallbacks(spaceLongRunnable)
-                                        if (!spaceLongHandled) {
-                                            flushPendingDeadKey()
-                                            currentInputConnection?.commitText(" ", 1)
-                                        }
-                                        true
-                                    }
-                                    MotionEvent.ACTION_CANCEL -> {
-                                        v.isPressed = false
-                                        handler.removeCallbacks(spaceLongRunnable)
-                                        true
-                                    }
-                                    else -> false
-                                }
-                            }
-                        }
-
-                        else -> {
-                            attachFastKeyTouchListener(this, keyCode, radiusPx)
-                        }
-                    }
                 }
+
+                if (keyCode.length == 1 && keyCode[0].isLetter()) {
+                    charButtons.add(keyCode to btn)
+                }
+                if (keyCode == "SHIFT") {
+                    shiftButtonRef = btn
+                }
+
+                val hasLongPress = keyCode in listOf("SHIFT", "DEL", "SPACE") ||
+                    longPressAlternatives.containsKey(keyCode.lowercase())
+
+                activeKeyEntries.add(KeyEntry(keyCode, btn, hasLongPress))
                 rowLayout.addView(btn)
             }
-            rootLayout.addView(rowLayout)
+            gridContainer.addView(rowLayout)
         }
+
+        rootLayout.addView(gridContainer)
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    private fun attachFastKeyTouchListener(button: Button, keyCode: String, radiusPx: Float) {
-        var longPressTriggered = false
-        var activePopupButtons = emptyList<Pair<String, Button>>()
+    private fun findKeyAt(container: View, x: Float, y: Float): KeyEntry? {
+        if (activeKeyEntries.isEmpty()) return null
+        val cLoc = IntArray(2)
+        container.getLocationOnScreen(cLoc)
+        val screenX = cLoc[0] + x
+        val screenY = cLoc[1] + y
 
-        val longPressRunnable = Runnable {
-            val baseAlternatives = longPressAlternatives[keyCode.lowercase()]
-            if (!baseAlternatives.isNullOrEmpty()) {
-                longPressTriggered = true
-                button.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                val alternatives = if (isShifted || isCapsLock) {
-                    baseAlternatives.map { it.uppercase() }
-                } else {
-                    baseAlternatives
-                }
-                activePopupButtons = showAlternativesPopup(button, alternatives, radiusPx)
+        val bLoc = IntArray(2)
+        var bestEntry: KeyEntry? = null
+        var bestDistSq = Float.MAX_VALUE
+
+        for (entry in activeKeyEntries) {
+            val b = entry.button
+            b.getLocationOnScreen(bLoc)
+            val left = bLoc[0].toFloat()
+            val top = bLoc[1].toFloat()
+            val right = left + b.width
+            val bottom = top + b.height
+
+            if (screenX >= left && screenX <= right && screenY >= top && screenY <= bottom) {
+                return entry
+            }
+
+            // Fallback na najbližší kláves v medzere medzi tlačidlami
+            val cx = (left + right) / 2f
+            val cy = (top + bottom) / 2f
+            val dx = screenX - cx
+            val dy = screenY - cy
+            val distSq = dx * dx + dy * dy
+            if (distSq < bestDistSq) {
+                bestDistSq = distSq
+                bestEntry = entry
             }
         }
+        return bestEntry
+    }
 
-        button.setOnTouchListener { v, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    v.isPressed = true
-                    longPressTriggered = false
-                    activePopupButtons = emptyList()
-                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    private fun handleGridTouchEvent(container: View, event: MotionEvent) {
+        val action = event.actionMasked
+        val index = event.actionIndex
+        val pointerId = event.getPointerId(index)
 
-                    if (longPressAlternatives.containsKey(keyCode.lowercase())) {
-                        val delayMs = getPrefs().getInt("long_press_ms", 170).toLong()
-                        handler.postDelayed(longPressRunnable, delayMs)
+        when (action) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                // OKAMŽITÝ ROLLOVER: Ak už jeden prst drží kláves a druhý prst ťukne na ďalší,
+                // okamžite dokončíme predošlý kláves bez čakania na zdvihnutie prvého prsta!
+                if (activePointers.isNotEmpty()) {
+                    val existingIds = activePointers.keys.toList()
+                    for (oldId in existingIds) {
+                        val oldState = activePointers.remove(oldId) ?: continue
+                        finalizePointerEarlyOnRollover(oldState)
                     }
-                    true
                 }
 
-                MotionEvent.ACTION_MOVE -> {
-                    if (longPressTriggered && activePopupButtons.isNotEmpty()) {
-                        val rawX = event.rawX.toInt()
-                        val rawY = event.rawY.toInt()
+                val entry = findKeyAt(container, event.getX(index), event.getY(index)) ?: return
+                onKeyFingerDown(pointerId, entry)
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                for (i in 0 until event.pointerCount) {
+                    val pId = event.getPointerId(i)
+                    val state = activePointers[pId] ?: continue
+                    if (state.longPressTriggered && state.popupButtons.isNotEmpty()) {
+                        val cLoc = IntArray(2)
+                        container.getLocationOnScreen(cLoc)
+                        val rawX = (cLoc[0] + event.getX(i)).toInt()
+                        val rawY = (cLoc[1] + event.getY(i)).toInt()
                         val loc = IntArray(2)
-                        for ((_, pBtn) in activePopupButtons) {
+                        for ((_, pBtn) in state.popupButtons) {
                             pBtn.getLocationOnScreen(loc)
                             val rect = Rect(loc[0], loc[1] - 60, loc[0] + pBtn.width, loc[1] + pBtn.height + 80)
                             pBtn.isPressed = rect.contains(rawX, rawY)
                         }
                     }
-                    true
                 }
+            }
 
-                MotionEvent.ACTION_UP -> {
-                    v.isPressed = false
-                    handler.removeCallbacks(longPressRunnable)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                val state = activePointers.remove(pointerId) ?: return
+                onKeyFingerUp(state)
+            }
 
-                    if (longPressTriggered) {
-                        val selectedBtn = activePopupButtons.firstOrNull { it.second.isPressed }
-                            ?: if (activePopupButtons.size == 1) activePopupButtons.first() else null
-
-                        if (selectedBtn != null) {
-                            altPopup?.dismiss()
-                            altPopup = null
-                            commitTextWithSmartRules(selectedBtn.first)
-                        }
-                    } else {
-                        handleKeyPress(keyCode)
-                    }
-                    true
-                }
-
-                MotionEvent.ACTION_CANCEL -> {
-                    v.isPressed = false
-                    handler.removeCallbacks(longPressRunnable)
-                    true
-                }
-
-                else -> false
+            MotionEvent.ACTION_CANCEL -> {
+                clearAllPointers()
             }
         }
+    }
+
+    private fun onKeyFingerDown(pointerId: Int, entry: KeyEntry) {
+        val btn = entry.button
+        val keyCode = entry.code
+        btn.isPressed = true
+        btn.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+
+        val state = PointerState(pointerId = pointerId, keyEntry = entry)
+
+        when (keyCode) {
+            "DEL" -> {
+                state.committedOnDown = true
+                performDelete()
+                isDeleting = true
+                handler.postDelayed(deleteRunnable, 340)
+            }
+
+            "SHIFT" -> {
+                val r = Runnable {
+                    state.longPressTriggered = true
+                    btn.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    isCapsLock = !isCapsLock
+                    isShifted = isCapsLock
+                    updateShiftVisuals()
+                }
+                state.longPressRunnable = r
+                handler.postDelayed(r, 280)
+            }
+
+            "SPACE" -> {
+                val r = Runnable {
+                    state.longPressTriggered = true
+                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                    imm.showInputMethodPicker()
+                }
+                state.longPressRunnable = r
+                handler.postDelayed(r, 380)
+            }
+
+            else -> {
+                if (!entry.supportsLongPress) {
+                    // Okamžitý zápis pri dotyku (0 ms čakania!)
+                    state.committedOnDown = true
+                    handleKeyPress(keyCode)
+                } else {
+                    val r = Runnable {
+                        val baseAlternatives = longPressAlternatives[keyCode.lowercase()]
+                        if (!baseAlternatives.isNullOrEmpty()) {
+                            state.longPressTriggered = true
+                            btn.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            val alternatives = if (isShifted || isCapsLock) {
+                                baseAlternatives.map { it.uppercase() }
+                            } else {
+                                baseAlternatives
+                            }
+                            state.popupButtons = showAlternativesPopup(btn, alternatives, cachedRadiusPx)
+                        }
+                    }
+                    state.longPressRunnable = r
+                    handler.postDelayed(r, cachedLongPressMs)
+                }
+            }
+        }
+
+        activePointers[pointerId] = state
+    }
+
+    private fun finalizePointerEarlyOnRollover(state: PointerState) {
+        state.longPressRunnable?.let { handler.removeCallbacks(it) }
+        state.keyEntry.button.isPressed = false
+
+        if (state.keyEntry.code == "DEL") {
+            isDeleting = false
+            handler.removeCallbacks(deleteRunnable)
+            return
+        }
+
+        if (state.committedOnDown || state.longPressTriggered) {
+            return
+        }
+
+        when (state.keyEntry.code) {
+            "SHIFT" -> toggleShiftTap()
+            "SPACE" -> {
+                flushPendingDeadKey()
+                currentInputConnection?.commitText(" ", 1)
+            }
+            else -> handleKeyPress(state.keyEntry.code)
+        }
+    }
+
+    private fun onKeyFingerUp(state: PointerState) {
+        state.longPressRunnable?.let { handler.removeCallbacks(it) }
+        state.keyEntry.button.isPressed = false
+
+        if (state.keyEntry.code == "DEL") {
+            isDeleting = false
+            handler.removeCallbacks(deleteRunnable)
+            return
+        }
+
+        if (state.committedOnDown) {
+            return
+        }
+
+        if (state.longPressTriggered) {
+            if (state.popupButtons.isNotEmpty()) {
+                val selectedBtn = state.popupButtons.firstOrNull { it.second.isPressed }
+                    ?: if (state.popupButtons.size == 1) state.popupButtons.first() else null
+
+                if (selectedBtn != null) {
+                    altPopup?.dismiss()
+                    altPopup = null
+                    commitTextWithSmartRules(selectedBtn.first)
+                }
+            }
+            return
+        }
+
+        when (state.keyEntry.code) {
+            "SHIFT" -> toggleShiftTap()
+            "SPACE" -> {
+                flushPendingDeadKey()
+                currentInputConnection?.commitText(" ", 1)
+            }
+            else -> handleKeyPress(state.keyEntry.code)
+        }
+    }
+
+    private fun toggleShiftTap() {
+        if (isCapsLock) {
+            isCapsLock = false
+            isShifted = false
+        } else {
+            isShifted = !isShifted
+        }
+        updateShiftVisuals()
     }
 
     private fun showAlternativesPopup(
@@ -780,7 +882,7 @@ class SlovakDeadKeyIme : InputMethodService() {
         override fun run() {
             if (isDeleting) {
                 performDelete()
-                handler.postDelayed(this, 60)
+                handler.postDelayed(this, 55)
             }
         }
     }
