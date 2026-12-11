@@ -3,7 +3,7 @@
     android:settingsActivity="sk.tvoja.klavesnica.SettingsActivity"
     android:supportsSwitchingToNextInputMethod="true">
     <subtype
-        android:label="Slovenčina (Dead Keys)"
         android:imeSubtypeLocale="sk_SK"
-        android:imeSubtypeMode="keyboard" />
+        android:imeSubtypeMode="keyboard"
+        android:label="Slovenčina (Post-diakritika)" />
 </input-method>
