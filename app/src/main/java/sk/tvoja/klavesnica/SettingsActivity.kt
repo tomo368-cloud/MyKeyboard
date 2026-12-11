@@ -42,7 +42,7 @@ class SettingsActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "Moja SK Klávesnica v3.2"
+            text = "Moja SK Klávesnica v3.3"
             textSize = 24f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -50,7 +50,7 @@ class SettingsActivity : Activity() {
         root.addView(title)
 
         val subtitle = TextView(this).apply {
-            text = "Nastavenie rozmerov, gest, inteligentnej interpunkcie a screenshotov"
+            text = "Presnosť písania, návrhy slov, gestá a rozmery klávesov"
             textSize = 14f
             setTextColor(Color.parseColor("#AAAAAA"))
             setPadding(0, (4 * density).toInt(), 0, (20 * density).toInt())
@@ -59,13 +59,43 @@ class SettingsActivity : Activity() {
 
         val smartCard = createCard(density)
         val smartTitle = TextView(this).apply {
-            text = "Inteligentné funkcie a gestá"
+            text = "Presnosť, opravy a gestá"
             textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             setPadding(0, 0, 0, (10 * density).toInt())
         }
         smartCard.addView(smartTitle)
+
+        addSwitchControl(
+            container = smartCard,
+            title = "Návrhy opráv slov v hornej lište",
+            subtitle = "Zobrazí 3 slovenské návrhy pre opravu preklepu jedným ťuknutím",
+            checked = prefs.getBoolean("spell_suggestions", true),
+            density = density
+        ) { isChecked ->
+            prefs.edit().putBoolean("spell_suggestions", isChecked).apply()
+        }
+
+        addSwitchControl(
+            container = smartCard,
+            title = "Automatická oprava medzerníkom",
+            subtitle = "Pri preklepe automaticky nahradí slovo prvým návrhom (Backspace vráti pôvodné)",
+            checked = prefs.getBoolean("auto_correct_space", false),
+            density = density
+        ) { isChecked ->
+            prefs.edit().putBoolean("auto_correct_space", isChecked).apply()
+        }
+
+        addSwitchControl(
+            container = smartCard,
+            title = "Náhľad stlačeného klávesu (bublina)",
+            subtitle = "Zobrazí písmeno nad prstom pri ťuknutí aj pri potiahnutí hore",
+            checked = prefs.getBoolean("key_preview_popup", true),
+            density = density
+        ) { isChecked ->
+            prefs.edit().putBoolean("key_preview_popup", isChecked).apply()
+        }
 
         addSwitchControl(
             container = smartCard,
@@ -129,8 +159,8 @@ class SettingsActivity : Activity() {
             label = "Čas pre dlhé stlačenie (alternatívy)",
             unit = "ms",
             min = 120,
-            max = 250,
-            current = prefs.getInt("long_press_ms", 170),
+            max = 260,
+            current = prefs.getInt("long_press_ms", 185),
             density = density
         ) { value ->
             prefs.edit().putInt("long_press_ms", value).apply()
@@ -140,9 +170,9 @@ class SettingsActivity : Activity() {
             container = sizeCard,
             label = "Výška klávesov",
             unit = "dp",
-            min = 38,
-            max = 72,
-            current = prefs.getInt("key_height_dp", 50),
+            min = 40,
+            max = 74,
+            current = prefs.getInt("key_height_dp", 52),
             density = density
         ) { value ->
             prefs.edit().putInt("key_height_dp", value).apply()
@@ -154,7 +184,7 @@ class SettingsActivity : Activity() {
             unit = "dp",
             min = 2,
             max = 14,
-            current = prefs.getInt("key_gap_dp", 6),
+            current = prefs.getInt("key_gap_dp", 5),
             density = density
         ) { value ->
             prefs.edit().putInt("key_gap_dp", value).apply()
