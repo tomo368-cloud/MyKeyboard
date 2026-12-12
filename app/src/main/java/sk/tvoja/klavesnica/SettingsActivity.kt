@@ -42,7 +42,7 @@ class SettingsActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "Moja SK Klávesnica v3.5"
+            text = "Moja SK Klávesnica v3.6"
             textSize = 24f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -117,14 +117,37 @@ class SettingsActivity : Activity() {
             prefs.edit().putBoolean("auto_space_punctuation", isChecked).apply()
         }
 
+        val currentSwipeDir = prefs.getString(
+            "swipe_diacritic_dir",
+            if (prefs.getBoolean("swipe_up_diacritics", true)) "up" else "off"
+        ) ?: "up"
+
+        addThreeOptionSelector(
+            container = smartCard,
+            title = "Diakritika potiahnutím prsta (Swipe)",
+            subtitle = "Vyber si, či chceš písať dĺžne a mäkčene potiahnutím nahor alebo nadol",
+            options = listOf(
+                "up" to "Nahor (↑)",
+                "down" to "Nadol (↓)",
+                "off" to "Vypnuté"
+            ),
+            selectedKey = currentSwipeDir,
+            density = density
+        ) { chosen ->
+            prefs.edit()
+                .putString("swipe_diacritic_dir", chosen)
+                .putBoolean("swipe_up_diacritics", chosen != "off")
+                .apply()
+        }
+
         addSwitchControl(
             container = smartCard,
-            title = "Diakritika potiahnutím hore (Swipe)",
-            subtitle = "Potiahnutím prsta hore po klávese napíše SK znak (o → ó, a → á, l → ľ...)",
-            checked = prefs.getBoolean("swipe_up_diacritics", true),
+            title = "Rozdelená klávesnica na rozloženom Folde",
+            subtitle = "Pri otvorenom veľkom displeji rozdelí klávesnicu na dve polovice pre pohodlné písanie palcami",
+            checked = prefs.getBoolean("split_on_unfolded", true),
             density = density
         ) { isChecked ->
-            prefs.edit().putBoolean("swipe_up_diacritics", isChecked).apply()
+            prefs.edit().putBoolean("split_on_unfolded", isChecked).apply()
         }
 
         root.addView(smartCard)
@@ -210,6 +233,18 @@ class SettingsActivity : Activity() {
             density = density
         ) { value ->
             prefs.edit().putInt("key_radius_dp", value).apply()
+        }
+
+        addSliderControl(
+            container = sizeCard,
+            label = "Šírka stredovej medzery (rozložený Fold)",
+            unit = "dp",
+            min = 24,
+            max = 110,
+            current = prefs.getInt("split_gap_dp", 52),
+            density = density
+        ) { value ->
+            prefs.edit().putInt("split_gap_dp", value).apply()
         }
 
         root.addView(sizeCard)
@@ -390,5 +425,78 @@ class SettingsActivity : Activity() {
             })
         }
         container.addView(seekBar)
+    }
+
+    private fun addThreeOptionSelector(
+        container: LinearLayout,
+        title: String,
+        subtitle: String,
+        options: List<Pair<String, String>>,
+        selectedKey: String,
+        density: Float,
+        onSelect: (String) -> Unit
+    ) {
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (8 * density).toInt(), 0, (12 * density).toInt())
+        }
+
+        val titleView = TextView(this).apply {
+            text = title
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        }
+        val subView = TextView(this).apply {
+            text = subtitle
+            textSize = 12f
+            setTextColor(Color.parseColor("#AAAAAA"))
+            setPadding(0, (2 * density).toInt(), 0, (8 * density).toInt())
+        }
+        wrap.addView(titleView)
+        wrap.addView(subView)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        val buttons = mutableListOf<Pair<String, Button>>()
+        fun refreshStyles(active: String) {
+            for ((k, b) in buttons) {
+                val isSel = k == active
+                b.background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (isSel) "#2E5BFF" else "#2A2A2A"))
+                    cornerRadius = 8 * density
+                }
+                b.setTextColor(if (isSel) Color.WHITE else Color.parseColor("#CCCCCC"))
+            }
+        }
+
+        options.forEachIndexed { idx, (key, label) ->
+            val btn = Button(this).apply {
+                text = label
+                isAllCaps = false
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding((6 * density).toInt(), 0, (6 * density).toInt(), 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    (40 * density).toInt(),
+                    1f
+                ).apply {
+                    if (idx > 0) setMargins((6 * density).toInt(), 0, 0, 0)
+                }
+                setOnClickListener {
+                    refreshStyles(key)
+                    onSelect(key)
+                }
+            }
+            buttons.add(key to btn)
+            btnRow.addView(btn)
+        }
+
+        refreshStyles(selectedKey)
+        wrap.addView(btnRow)
+        container.addView(wrap)
     }
 }

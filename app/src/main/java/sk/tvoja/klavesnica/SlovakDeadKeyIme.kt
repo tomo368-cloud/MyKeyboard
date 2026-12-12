@@ -2,6 +2,7 @@ package sk.tvoja.klavesnica
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ContentUris
@@ -29,6 +30,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputContentInfo
@@ -64,6 +66,9 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         var keyEntry: KeyEntry,
         val startX: Float,
         val startY: Float,
+        var lastTrackpadX: Float = startX,
+        var lastTrackpadY: Float = startY,
+        var spaceTrackpadActive: Boolean = false,
         var committedOnDown: Boolean = false,
         var swipeTriggered: Boolean = false,
         var longPressTriggered: Boolean = false,
@@ -80,14 +85,20 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
     private var cachedLongPressMs = 185L
     private var cachedRadiusPx = 20f
     private var cachedAutoSpacePunctuation = true
-    private var cachedSwipeUpDiacritics = true
+    private var cachedSwipeDiacriticDir = "up" // "up", "down", "off"
     private var cachedSpellSuggestions = true
     private var cachedAutoCorrectSpace = false
     private var cachedKeyPreviewPopup = true
     private var cachedShowDeadKeys = false
+    private var cachedSplitOnUnfolded = true
+    private var cachedSplitGapPx = 140
     private var swipeThresholdPx = 56f
+    private var trackpadStepXPx = 36f
+    private var trackpadStepYPx = 48f
 
     private var lastAutoSpaceAfterSentencePunct = false
+    private var lastAutoSpaceAfterWordSuggestion = false
+    private var spaceTrackpadHintActive = false
     private var lastCommittedKeyCode = ""
     private var lastCommittedKeyTime = 0L
 
@@ -197,6 +208,14 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         listOf("123", ",", "EMOJI", "SPACE", ".", "ENTER")
     )
 
+    private val letterRowsCompactSplit = listOf(
+        listOf("1", "2", "3", "4", "5", "SPLIT_GAP", "6", "7", "8", "9", "0"),
+        listOf("q", "w", "e", "r", "t", "SPLIT_GAP", "z", "u", "i", "o", "p"),
+        listOf("a", "s", "d", "f", "g", "SPLIT_GAP", "h", "j", "k", "l"),
+        listOf("SHIFT", "y", "x", "c", "v", "SPLIT_GAP", "b", "n", "m", "DEL"),
+        listOf("123", ",", "SPACE", "SPLIT_GAP", "SPACE", "EMOJI", ".", "ENTER")
+    )
+
     private val letterRowsWithDeadKeys = listOf(
         listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
         listOf("q", "w", "e", "r", "t", "z", "u", "i", "o", "p"),
@@ -205,11 +224,26 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         listOf("123", ",", "EMOJI", "SPACE", ".", "ENTER")
     )
 
+    private val letterRowsWithDeadKeysSplit = listOf(
+        listOf("1", "2", "3", "4", "5", "SPLIT_GAP", "6", "7", "8", "9", "0"),
+        listOf("q", "w", "e", "r", "t", "SPLIT_GAP", "z", "u", "i", "o", "p"),
+        listOf("a", "s", "d", "f", "g", "SPLIT_GAP", "h", "j", "k", "l", "´"),
+        listOf("SHIFT", "y", "x", "c", "v", "SPLIT_GAP", "b", "n", "m", "ˇ", "DEL"),
+        listOf("123", ",", "SPACE", "SPLIT_GAP", "SPACE", "EMOJI", ".", "ENTER")
+    )
+
     private val symbolRows = listOf(
         listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
         listOf("@", "#", "€", "_", "&", "-", "+", "(", ")", "/"),
         listOf("^", "¨", "*", "\"", "'", ":", ";", "!", "?", "DEL"),
         listOf("ABC", ",", "EMOJI", "SPACE", ".", "ENTER")
+    )
+
+    private val symbolRowsSplit = listOf(
+        listOf("1", "2", "3", "4", "5", "SPLIT_GAP", "6", "7", "8", "9", "0"),
+        listOf("@", "#", "€", "_", "&", "SPLIT_GAP", "-", "+", "(", ")", "/"),
+        listOf("^", "¨", "*", "\"", "'", "SPLIT_GAP", ":", ";", "!", "?", "DEL"),
+        listOf("ABC", ",", "SPACE", "SPLIT_GAP", "SPACE", "EMOJI", ".", "ENTER")
     )
 
     private val emojiCategories = listOf(
@@ -295,6 +329,8 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         currentEditorInfo = info
         pendingDeadKey = null
         lastAutoSpaceAfterSentencePunct = false
+        lastAutoSpaceAfterWordSuggestion = false
+        spaceTrackpadHintActive = false
         lastAutoCorrectedOriginal = null
         lastAutoCorrectedReplacement = null
         suppressedAutoCorrectWord = null
@@ -303,11 +339,67 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         altPopup?.dismiss()
         hideKeyPreview()
 
-        val caps = info?.inputType?.and(InputType.TYPE_TEXT_FLAG_CAP_SENTENCES) != 0
-        if (caps && !isCapsLock) {
-            isShifted = true
-        }
+        updateAutoCapAtCursor(currentInputConnection, refreshUi = false)
         buildKeyboard()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::rootLayout.isInitialized) {
+            buildKeyboard()
+        }
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        if (currentMode == PanelMode.LETTERS && !isCapsLock && activePointers.isEmpty()) {
+            updateAutoCapAtCursor(currentInputConnection, refreshUi = true)
+        }
+    }
+
+    private fun shouldAutoCapAtCursor(ic: InputConnection?): Boolean {
+        val info = currentEditorInfo ?: return false
+        val inputType = info.inputType
+        if (inputType == InputType.TYPE_NULL) return false
+
+        val capChars = (inputType and InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS) != 0
+        val capWords = (inputType and InputType.TYPE_TEXT_FLAG_CAP_WORDS) != 0
+        val capSentences = (inputType and InputType.TYPE_TEXT_FLAG_CAP_SENTENCES) != 0
+
+        if (!capChars && !capWords && !capSentences) return false
+        if (capChars) return true
+
+        val before = ic?.getTextBeforeCursor(16, 0)?.toString() ?: return capSentences
+        if (before.isEmpty()) return true
+        if (capWords && before.last().isWhitespace()) return true
+        if (before.endsWith("\n")) return true
+
+        // Začiatok novej vety po . ? ! (aj s jednou alebo viacerými medzerami)
+        if (before.last() == ' ') {
+            val trimmed = before.trimEnd(' ')
+            if (trimmed.isEmpty()) return true
+            val lastPunct = trimmed.last()
+            if (lastPunct == '.' || lastPunct == '?' || lastPunct == '!') {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun updateAutoCapAtCursor(ic: InputConnection?, refreshUi: Boolean) {
+        if (isCapsLock) return
+        val wantShift = shouldAutoCapAtCursor(ic)
+        if (wantShift && !isShifted) {
+            isShifted = true
+            if (refreshUi) updateShiftVisuals()
+        }
     }
 
     private fun getPrefs() = getSharedPreferences("keyboard_prefs", Context.MODE_PRIVATE)
@@ -338,12 +430,22 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         cachedRadiusPx = prefs.getInt("key_radius_dp", 10) * density
         cachedLongPressMs = prefs.getInt("long_press_ms", 185).toLong()
         cachedAutoSpacePunctuation = prefs.getBoolean("auto_space_punctuation", true)
-        cachedSwipeUpDiacritics = prefs.getBoolean("swipe_up_diacritics", true)
+        cachedSwipeDiacriticDir = prefs.getString(
+            "swipe_diacritic_dir",
+            if (prefs.getBoolean("swipe_up_diacritics", true)) "up" else "off"
+        ) ?: "up"
         cachedSpellSuggestions = prefs.getBoolean("spell_suggestions", true)
         cachedAutoCorrectSpace = prefs.getBoolean("auto_correct_space", false)
         cachedKeyPreviewPopup = prefs.getBoolean("key_preview_popup", true)
         cachedShowDeadKeys = prefs.getBoolean("show_dead_keys", false)
+        cachedSplitOnUnfolded = prefs.getBoolean("split_on_unfolded", true)
+        cachedSplitGapPx = (prefs.getInt("split_gap_dp", 52) * density).toInt()
         swipeThresholdPx = 28f * density
+        trackpadStepXPx = 13f * density
+        trackpadStepYPx = 20f * density
+
+        val isUnfoldedWide = resources.configuration.screenWidthDp >= 580
+        val useSplitLayout = cachedSplitOnUnfolded && isUnfoldedWide
 
         rootLayout.setPadding(gapPx, gapPx, gapPx, (gapPx * 1.5f).toInt())
 
@@ -351,10 +453,18 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
 
         when (currentMode) {
             PanelMode.LETTERS -> {
-                val activeLetterRows = if (cachedShowDeadKeys) letterRowsWithDeadKeys else letterRowsCompact
-                buildMultiTouchKeyGrid(activeLetterRows, keyHeightPx, gapPx, cachedRadiusPx)
+                val activeLetterRows = when {
+                    useSplitLayout && cachedShowDeadKeys -> letterRowsWithDeadKeysSplit
+                    useSplitLayout && !cachedShowDeadKeys -> letterRowsCompactSplit
+                    !useSplitLayout && cachedShowDeadKeys -> letterRowsWithDeadKeys
+                    else -> letterRowsCompact
+                }
+                buildMultiTouchKeyGrid(activeLetterRows, keyHeightPx, gapPx, cachedRadiusPx, useSplitLayout)
             }
-            PanelMode.SYMBOLS -> buildMultiTouchKeyGrid(symbolRows, keyHeightPx, gapPx, cachedRadiusPx)
+            PanelMode.SYMBOLS -> {
+                val activeSymbolRows = if (useSplitLayout) symbolRowsSplit else symbolRows
+                buildMultiTouchKeyGrid(activeSymbolRows, keyHeightPx, gapPx, cachedRadiusPx, useSplitLayout)
+            }
             PanelMode.EMOJI -> buildEmojiPanel(keyHeightPx, gapPx, cachedRadiusPx)
             PanelMode.CLIPBOARD -> buildClipboardPanel(keyHeightPx, gapPx, cachedRadiusPx)
         }
@@ -375,7 +485,11 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         val status = statusTextView ?: return
         val suggBox = suggestionsContainer ?: return
 
-        if (pendingDeadKey != null) {
+        if (spaceTrackpadHintActive) {
+            suggBox.visibility = View.GONE
+            status.visibility = View.VISIBLE
+            status.text = "◀ Posun kurzora ▶"
+        } else if (pendingDeadKey != null) {
             suggBox.visibility = View.GONE
             status.visibility = View.VISIBLE
             status.text = "Čaká znak pre: $pendingDeadKey"
@@ -470,8 +584,49 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                         applySuggestionWord(item.commitWord)
                     }
                 }
+                if (!item.isVerbatimOriginal) {
+                    setOnLongClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        showDeleteWordConfirmationDialog(item.commitWord)
+                        true
+                    }
+                }
             }
             suggBox.addView(chip)
+        }
+    }
+
+    private fun showDeleteWordConfirmationDialog(wordToDelete: String) {
+        val token = rootLayout.windowToken ?: return
+        try {
+            val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Zmazať slovo zo slovníka?")
+                .setMessage("Naozaj chceš odstrániť slovo „$wordToDelete“ z návrhov a naučených slov?")
+                .setPositiveButton("Zmazať") { d, _ ->
+                    typoEngine.removeWord(wordToDelete)
+                    currentSuggestions = currentSuggestions.filterNot { it.equals(wordToDelete, ignoreCase = true) }
+                    updateStatusIndicator()
+                    Toast.makeText(this, "Slovo „$wordToDelete“ bolo zmazané", Toast.LENGTH_SHORT).show()
+                    d.dismiss()
+                }
+                .setNegativeButton("Zrušiť") { d, _ ->
+                    d.dismiss()
+                }
+                .create()
+
+            dialog.window?.let { win ->
+                val lp = win.attributes
+                lp.token = token
+                lp.type = WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG
+                win.attributes = lp
+                win.addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+            }
+            dialog.show()
+        } catch (_: Exception) {
+            typoEngine.removeWord(wordToDelete)
+            currentSuggestions = currentSuggestions.filterNot { it.equals(wordToDelete, ignoreCase = true) }
+            updateStatusIndicator()
+            Toast.makeText(this, "Slovo „$wordToDelete“ bolo zmazané", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -572,7 +727,13 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun buildMultiTouchKeyGrid(rows: List<List<String>>, keyHeightPx: Int, gapPx: Int, radiusPx: Float) {
+    private fun buildMultiTouchKeyGrid(
+        rows: List<List<String>>,
+        keyHeightPx: Int,
+        gapPx: Int,
+        radiusPx: Float,
+        isSplit: Boolean = false
+    ) {
         val density = resources.displayMetrics.density
         val halfGap = gapPx / 2
 
@@ -608,10 +769,18 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             }
 
             for (keyCode in row) {
+                if (keyCode == "SPLIT_GAP") {
+                    val spacer = View(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(cachedSplitGapPx, actualHeight)
+                    }
+                    rowLayout.addView(spacer)
+                    continue
+                }
+
                 val isDiacriticKey = keyCode in listOf("´", "ˇ", "^", "¨")
 
                 val weight = when (keyCode) {
-                    "SPACE" -> 3.6f
+                    "SPACE" -> if (isSplit) 2.2f else 3.6f
                     "SHIFT", "DEL", "123", "ABC", "ENTER" -> 1.35f
                     "EMOJI" -> 1.15f
                     else -> 1.0f
@@ -808,13 +977,53 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                     val dx = curX - state.startX
                     val dy = curY - state.startY
 
-                    // 1. Swipe-up diakritika
-                    if (cachedSwipeUpDiacritics &&
+                    // 0. Posun kurzora ťahaním po medzerníku (Spacebar Trackpad)
+                    if (state.keyEntry.code == "SPACE") {
+                        if (!state.spaceTrackpadActive && abs(dx) > trackpadStepXPx * 1.3f) {
+                            state.spaceTrackpadActive = true
+                            state.longPressRunnable?.let { handler.removeCallbacks(it) }
+                            state.lastTrackpadX = curX
+                            state.lastTrackpadY = curY
+                            spaceTrackpadHintActive = true
+                            updateStatusIndicator()
+                            state.keyEntry.button.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        }
+                        if (state.spaceTrackpadActive) {
+                            val deltaX = curX - state.lastTrackpadX
+                            val deltaY = curY - state.lastTrackpadY
+                            if (abs(deltaX) >= trackpadStepXPx) {
+                                val steps = (deltaX / trackpadStepXPx).toInt()
+                                val keyCodeMove = if (steps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+                                repeat(abs(steps)) {
+                                    sendCursorDpadKey(keyCodeMove)
+                                }
+                                state.keyEntry.button.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                                state.lastTrackpadX += steps * trackpadStepXPx
+                            }
+                            if (abs(deltaY) >= trackpadStepYPx) {
+                                val stepsY = (deltaY / trackpadStepYPx).toInt()
+                                val keyCodeMoveY = if (stepsY > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
+                                repeat(abs(stepsY)) {
+                                    sendCursorDpadKey(keyCodeMoveY)
+                                }
+                                state.lastTrackpadY += stepsY * trackpadStepYPx
+                            }
+                        }
+                        continue
+                    }
+
+                    // 1. Swipe diakritika (nahor alebo nadol podľa nastavenia)
+                    if (cachedSwipeDiacriticDir != "off" &&
                         !state.swipeTriggered &&
                         !state.committedOnDown &&
                         !state.longPressTriggered
                     ) {
-                        if (dy < -swipeThresholdPx && abs(dy) > abs(dx) * 1.2f) {
+                        val validDir = when (cachedSwipeDiacriticDir) {
+                            "up" -> dy < -swipeThresholdPx && abs(dy) > abs(dx) * 1.2f
+                            "down" -> dy > swipeThresholdPx && abs(dy) > abs(dx) * 1.2f
+                            else -> false
+                        }
+                        if (validDir) {
                             val mapped = swipeUpDiacriticMap[state.keyEntry.code.lowercase()]
                             if (mapped != null) {
                                 state.swipeTriggered = true
@@ -938,16 +1147,19 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
 
             "SPACE" -> {
                 val r = Runnable {
-                    state.longPressTriggered = true
-                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                    imm.showInputMethodPicker()
+                    state.spaceTrackpadActive = true
+                    state.lastTrackpadX = x
+                    state.lastTrackpadY = y
+                    spaceTrackpadHintActive = true
+                    updateStatusIndicator()
+                    btn.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 }
                 state.longPressRunnable = r
-                handler.postDelayed(r, 380)
+                handler.postDelayed(r, 220)
             }
 
             else -> {
-                val canSwipe = cachedSwipeUpDiacritics && swipeUpDiacriticMap.containsKey(keyCode.lowercase())
+                val canSwipe = cachedSwipeDiacriticDir != "off" && swipeUpDiacriticMap.containsKey(keyCode.lowercase())
                 if (!entry.supportsLongPress && !canSwipe) {
                     state.committedOnDown = true
                     handleKeyPress(keyCode)
@@ -971,6 +1183,12 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             return
         }
 
+        if (state.spaceTrackpadActive) {
+            spaceTrackpadHintActive = false
+            updateStatusIndicator()
+            return
+        }
+
         if (state.committedOnDown || state.swipeTriggered || state.longPressTriggered) {
             return
         }
@@ -982,6 +1200,14 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         }
     }
 
+    private fun sendCursorDpadKey(keyCode: Int) {
+        val ic = currentInputConnection ?: return
+        lastAutoSpaceAfterWordSuggestion = false
+        lastAutoSpaceAfterSentencePunct = false
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+    }
+
     private fun onKeyFingerUp(state: PointerState) {
         state.longPressRunnable?.let { handler.removeCallbacks(it) }
         state.keyEntry.button.isPressed = false
@@ -990,6 +1216,12 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         if (state.keyEntry.code == "DEL") {
             isDeleting = false
             handler.removeCallbacks(deleteRunnable)
+            return
+        }
+
+        if (state.spaceTrackpadActive) {
+            spaceTrackpadHintActive = false
+            updateStatusIndicator()
             return
         }
 
@@ -1016,6 +1248,14 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             "SPACE" -> commitSpaceWithOptionalAutocorrect()
             else -> handleKeyPress(state.keyEntry.code)
         }
+    }
+
+    private fun sendCursorDpadKey(keyCode: Int) {
+        val ic = currentInputConnection ?: return
+        lastAutoSpaceAfterWordSuggestion = false
+        lastAutoSpaceAfterSentencePunct = false
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
     }
 
     private fun toggleShiftTap() {
@@ -1050,6 +1290,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                 ic.commitText("$matchedCase ", 1)
                 lastAutoCorrectedOriginal = currentWord
                 lastAutoCorrectedReplacement = matchedCase
+                lastAutoSpaceAfterWordSuggestion = true
                 suppressedAutoCorrectWord = null
                 clearSuggestions()
                 return
@@ -1061,6 +1302,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         }
         lastAutoCorrectedOriginal = null
         lastAutoCorrectedReplacement = null
+        lastAutoSpaceAfterWordSuggestion = false
         suppressedAutoCorrectWord = null
         ic.commitText(" ", 1)
         clearSuggestions()
@@ -1071,6 +1313,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         val currentWord = getCurrentWordBeforeCursor(ic)
         if (currentWord.isNotEmpty()) {
             ic.commitText(" ", 1)
+            lastAutoSpaceAfterWordSuggestion = true
             if (currentWord.length >= 2) {
                 typoEngine.learnWord(currentWord)
             }
@@ -1152,6 +1395,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             val cased = applySourceWordCasing(currentWord, replacement)
             ic.deleteSurroundingText(currentWord.length, 0)
             ic.commitText("$cased ", 1)
+            lastAutoSpaceAfterWordSuggestion = true
             typoEngine.learnWord(cased)
             lastAutoCorrectedOriginal = currentWord
             lastAutoCorrectedReplacement = cased
@@ -1365,12 +1609,14 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                     clearSuggestions()
                     if (cachedAutoSpacePunctuation) {
                         val before = ic.getTextBeforeCursor(2, 0)?.toString() ?: ""
-                        val shouldStripPrevAutoSpace = lastAutoSpaceAfterSentencePunct &&
+                        val shouldStripPrevSentenceSpace = lastAutoSpaceAfterSentencePunct &&
                             before.length == 2 &&
                             (before[0] == '.' || before[0] == '?' || before[0] == '!') &&
                             before[1] == ' '
+                        val shouldStripSuggestionSpace = lastAutoSpaceAfterWordSuggestion &&
+                            before.endsWith(" ")
 
-                        if (shouldStripPrevAutoSpace) {
+                        if (shouldStripPrevSentenceSpace || shouldStripSuggestionSpace) {
                             ic.deleteSurroundingText(1, 0)
                         }
                         ic.commitText("$textToCommit ", 1)
@@ -1379,6 +1625,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                         ic.commitText(textToCommit, 1)
                         lastAutoSpaceAfterSentencePunct = false
                     }
+                    lastAutoSpaceAfterWordSuggestion = false
 
                     if (!isCapsLock) {
                         isShifted = true
@@ -1390,14 +1637,20 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                     clearSuggestions()
                     lastAutoSpaceAfterSentencePunct = false
                     if (cachedAutoSpacePunctuation) {
+                        val before1 = ic.getTextBeforeCursor(1, 0)?.toString() ?: ""
+                        if (lastAutoSpaceAfterWordSuggestion && before1 == " ") {
+                            ic.deleteSurroundingText(1, 0)
+                        }
                         ic.commitText(", ", 1)
                     } else {
                         ic.commitText(",", 1)
                     }
+                    lastAutoSpaceAfterWordSuggestion = false
                     return
                 }
                 else -> {
                     lastAutoSpaceAfterSentencePunct = false
+                    lastAutoSpaceAfterWordSuggestion = false
                     ic.commitText(textToCommit, 1)
                     if (textToCommit.length == 1 && textToCommit[0].isLetter()) {
                         requestSpellCheckForCurrentWord()
@@ -1451,6 +1704,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
     private fun performDelete() {
         val ic = currentInputConnection ?: return
         lastAutoSpaceAfterSentencePunct = false
+        lastAutoSpaceAfterWordSuggestion = false
 
         // Ak sme práve automaticky opravili slovo medzerníkom, prvý Backspace vráti pôvodné slovo a zablokuje opätovnú auto-opravu
         val orig = lastAutoCorrectedOriginal
@@ -1483,6 +1737,9 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                 ic.deleteSurroundingText(1, 0)
             } else {
                 ic.commitText("", 1)
+            }
+            if (currentMode == PanelMode.LETTERS) {
+                updateAutoCapAtCursor(ic, refreshUi = true)
             }
             requestSpellCheckForCurrentWord()
         }

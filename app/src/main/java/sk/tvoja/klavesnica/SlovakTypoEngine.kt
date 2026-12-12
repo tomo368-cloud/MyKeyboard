@@ -11,9 +11,11 @@ import kotlin.math.min
 class SlovakTypoEngine(context: Context) {
 
     private val prefs = context.getSharedPreferences("sk_user_dict", Context.MODE_PRIVATE)
+    private val suppressedPrefs = context.getSharedPreferences("sk_suppressed_words", Context.MODE_PRIVATE)
     private val baseWords: Set<String>
     private val wordsByLength: Map<Int, List<String>>
     private val userWords = mutableMapOf<String, Int>()
+    private val suppressedWords = mutableSetOf<String>()
 
     // Súradnice klávesov na našej QWERTZ klávesnici (x: 0..9, y: 0..2) pre výpočet blízkosti preklepu
     private val keyCoords = mapOf(
@@ -47,18 +49,38 @@ class SlovakTypoEngine(context: Context) {
                 userWords[k] = v
             }
         }
+        for ((k, v) in suppressedPrefs.all) {
+            if (v == true && k.length >= 2) {
+                suppressedWords.add(k)
+            }
+        }
     }
 
     fun learnWord(rawWord: String) {
         val w = rawWord.trim().lowercase()
         if (w.length < 3 || !w.all { it.isLetter() }) return
+        if (suppressedWords.remove(w)) {
+            suppressedPrefs.edit().remove(w).apply()
+        }
         val count = (userWords[w] ?: 0) + 1
         userWords[w] = count
         prefs.edit().putInt(w, count).apply()
     }
 
+    fun removeWord(rawWord: String) {
+        val w = rawWord.trim().lowercase()
+        if (w.isEmpty()) return
+        userWords.remove(w)
+        prefs.edit().remove(w).apply()
+        if (baseWords.contains(w)) {
+            suppressedWords.add(w)
+            suppressedPrefs.edit().putBoolean(w, true).apply()
+        }
+    }
+
     fun isKnownWord(rawWord: String): Boolean {
         val w = rawWord.lowercase()
+        if (suppressedWords.contains(w)) return false
         return baseWords.contains(w) || (userWords[w] ?: 0) >= 1
     }
 
@@ -85,6 +107,7 @@ class SlovakTypoEngine(context: Context) {
         for (len in minLen..maxLen) {
             val bucket = wordsByLength[len] ?: continue
             for (word in bucket) {
+                if (suppressedWords.contains(word)) continue
                 // Rýchly filter: ak sa dĺžka líši alebo prvé písmeno nie je susedné a slovo je krátke
                 val dist = weightedEditDistance(input, word)
                 if (dist <= maxAllowedDistance(input.length)) {
