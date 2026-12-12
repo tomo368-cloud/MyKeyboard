@@ -19,6 +19,8 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
+import android.text.InputType
+import android.widget.EditText
 import android.widget.Toast
 
 class SettingsActivity : Activity() {
@@ -185,6 +187,55 @@ class SettingsActivity : Activity() {
         }
         permCard.addView(permBtn)
         root.addView(permCard)
+
+        val gifCard = createCard(density)
+        val gifTitle = TextView(this).apply {
+            text = "Nastavenie GIFov (voliteľné)"
+            textSize = 16f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+        }
+        gifCard.addView(gifTitle)
+
+        val gifSub = TextView(this).apply {
+            text = "Predvolene funguje bezkľúčové vyhľadávanie. Ak chceš používať Google Tenor API v2, vlož sem svoj API kľúč:"
+            textSize = 12f
+            setTextColor(Color.parseColor("#AAAAAA"))
+            setPadding(0, (4 * density).toInt(), 0, (10 * density).toInt())
+        }
+        gifCard.addView(gifSub)
+
+        val apiKeyInput = EditText(this).apply {
+            hint = "Tenor API v2 kľúč (nepovinné)"
+            setText(prefs.getString("tenor_api_key", "") ?: "")
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#777777"))
+            textSize = 13f
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            val padH = (12 * density).toInt()
+            val padV = (10 * density).toInt()
+            setPadding(padH, padV, padH, padV)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#2A2A2A"))
+                cornerRadius = 8 * density
+            }
+        }
+        gifCard.addView(apiKeyInput)
+
+        val saveApiBtn = createActionButton("Uložiť Tenor API kľúč", "#2A2A2A", density).apply {
+            setOnClickListener {
+                val cleanKey = apiKeyInput.text.toString().trim()
+                prefs.edit().putString("tenor_api_key", cleanKey).apply()
+                val msg = if (cleanKey.isEmpty()) {
+                    "Kľúč vymazaný – používa sa bezkľúčový režim GIFov"
+                } else {
+                    "Tenor API kľúč uložený"
+                }
+                Toast.makeText(this@SettingsActivity, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+        gifCard.addView(saveApiBtn)
+        root.addView(gifCard)
 
         val sizeCard = createCard(density)
 

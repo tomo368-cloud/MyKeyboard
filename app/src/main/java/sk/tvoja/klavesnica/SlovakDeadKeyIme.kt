@@ -2612,18 +2612,30 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
     }
 
     private fun fetchGifsFromTenor(query: String): List<GifItem> {
+        val prefs = getSharedPreferences("keyboard_prefs", Context.MODE_PRIVATE)
+        val tenorKey = prefs.getString("tenor_api_key", "")?.trim().orEmpty()
+        if (tenorKey.isNotEmpty()) {
+            val v2 = fetchGifsFromTenorV2(query, tenorKey)
+            if (v2.isNotEmpty()) return v2
+        }
+        return fetchGifsFromPublicFeed(query)
+    }
+
+    private fun fetchGifsFromTenorV2(query: String, apiKey: String): List<GifItem> {
         val results = mutableListOf<GifItem>()
         try {
             val encoded = URLEncoder.encode(query, "UTF-8")
+            val keyEnc = URLEncoder.encode(apiKey, "UTF-8")
             val endpoint = if (query.isBlank()) {
-                "https://g.tenor.com/v1/trending?key=LIVDSRZULELA&limit=24&media_filter=minimal"
+                "https://tenor.googleapis.com/v2/featured?key=$keyEnc&limit=24&media_filter=tinygif,gif"
             } else {
-                "https://g.tenor.com/v1/search?q=$encoded&key=LIVDSRZULELA&limit=24&media_filter=minimal"
+                "https://tenor.googleapis.com/v2/search?q=$encoded&key=$keyEnc&limit=24&media_filter=tinygif,gif"
             }
             val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 7000
                 readTimeout = 7000
                 requestMethod = "GET"
+                setRequestProperty("User-Agent", "MojaSKKlavesnica/3.9 Android")
             }
             if (conn.responseCode == 200) {
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
@@ -2633,15 +2645,12 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                     val obj = arr.optJSONObject(i) ?: continue
                     val id = obj.optString("id", "gif_$i")
                     val title = obj.optString("content_description", "GIF")
-                    val mediaArr = obj.optJSONArray("media") ?: continue
-                    val mediaObj = mediaArr.optJSONObject(0) ?: continue
-                    val tinyGif = mediaObj.optJSONObject("tinygif")
-                    val gifObj = mediaObj.optJSONObject("gif")
-                    val nanoGif = mediaObj.optJSONObject("nanogif")
+                    val formats = obj.optJSONObject("media_formats") ?: continue
+                    val tinyGif = formats.optJSONObject("tinygif")
+                    val gifObj = formats.optJSONObject("gif")
 
-                    val previewUrl = tinyGif?.optString("preview")?.takeIf { it.isNotBlank() }
-                        ?: nanoGif?.optString("preview")?.takeIf { it.isNotBlank() }
-                        ?: tinyGif?.optString("url")?.takeIf { it.isNotBlank() }
+                    val previewUrl = tinyGif?.optString("url")?.takeIf { it.isNotBlank() }
+                        ?: gifObj?.optString("url")?.takeIf { it.isNotBlank() }
                         ?: continue
                     val fullUrl = tinyGif?.optString("url")?.takeIf { it.isNotBlank() }
                         ?: gifObj?.optString("url")?.takeIf { it.isNotBlank() }
@@ -2651,6 +2660,78 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                 }
             }
             conn.disconnect()
+        } catch (_: Exception) {
+        }
+        return results
+    }
+
+    private fun fetchGifsFromPublicFeed(query: String): List<GifItem> {
+        val results = mutableListOf<GifItem>()
+        try {
+            val encoded = URLEncoder.encode(query, "UTF-8")
+            val endpoints = if (query.isBlank()) {
+                listOf(
+                    "https://www.reddit.com/r/reactiongifs/hot.json?limit=40&raw_json=1",
+                    "https://www.reddit.com/r/gifs/hot.json?limit=40&raw_json=1"
+                )
+            } else {
+                listOf(
+                    "https://www.reddit.com/r/reactiongifs/search.json?q=$encoded&restrict_sr=1&sort=relevance&limit=40&raw_json=1",
+                    "https://www.reddit.com/r/gifs/search.json?q=$encoded&restrict_sr=1&sort=relevance&limit=40&raw_json=1"
+                )
+            }
+
+            for (endpoint in endpoints) {
+                if (results.size >= 20) break
+                val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 7000
+                    readTimeout = 7000
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "android:sk.tvoja.klavesnica:v3.9 (by /u/moja_klavesnica)")
+                    setRequestProperty("Accept", "application/json")
+                }
+                if (conn.responseCode == 200) {
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    val root = JSONObject(body)
+                    val children = root.optJSONObject("data")?.optJSONArray("children") ?: JSONArray()
+                    for (i in 0 until children.length()) {
+                        val data = children.optJSONObject(i)?.optJSONObject("data") ?: continue
+                        if (data.optBoolean("over_18", false)) continue
+                        val id = data.optString("id", "rgif_$i")
+                        val title = data.optString("title", "GIF")
+                        var rawUrl = data.optString("url", "").trim()
+                        if (rawUrl.endsWith(".gifv", ignoreCase = true)) {
+                            rawUrl = rawUrl.dropLast(1)
+                        }
+                        if (!rawUrl.contains(".gif", ignoreCase = true)) continue
+                        if (rawUrl.startsWith("http://")) {
+                            rawUrl = "https://" + rawUrl.removePrefix("http://")
+                        }
+
+                        var thumbUrl = ""
+                        val images = data.optJSONObject("preview")?.optJSONArray("images")
+                        val firstImg = images?.optJSONObject(0)
+                        val resolutions = firstImg?.optJSONArray("resolutions")
+                        if (resolutions != null && resolutions.length() > 0) {
+                            val idx = minOf(2, resolutions.length() - 1)
+                            thumbUrl = resolutions.optJSONObject(idx)?.optString("url", "").orEmpty()
+                        }
+                        if (thumbUrl.isBlank()) {
+                            thumbUrl = firstImg?.optJSONObject("source")?.optString("url", "").orEmpty()
+                        }
+                        if (thumbUrl.isBlank()) {
+                            val t = data.optString("thumbnail", "")
+                            if (t.startsWith("http")) thumbUrl = t
+                        }
+                        val finalPreview = thumbUrl.ifBlank { rawUrl }
+                        if (results.none { it.id == id }) {
+                            results.add(GifItem(id = id, title = title, previewUrl = finalPreview, fullGifUrl = rawUrl))
+                        }
+                    }
+                }
+                conn.disconnect()
+            }
         } catch (_: Exception) {
         }
         return results
@@ -2753,6 +2834,8 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 6000
                 readTimeout = 6000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "android:sk.tvoja.klavesnica:v3.9")
             }
             val bmp = conn.inputStream.use { BitmapFactory.decodeStream(it) }
             conn.disconnect()
@@ -2776,6 +2859,8 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                     val conn = (URL(item.fullGifUrl).openConnection() as HttpURLConnection).apply {
                         connectTimeout = 8000
                         readTimeout = 8000
+                        instanceFollowRedirects = true
+                        setRequestProperty("User-Agent", "android:sk.tvoja.klavesnica:v3.9")
                     }
                     conn.inputStream.use { input ->
                         FileOutputStream(outFile).use { output ->
