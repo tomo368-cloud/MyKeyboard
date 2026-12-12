@@ -1200,13 +1200,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         }
     }
 
-    private fun sendCursorDpadKey(keyCode: Int) {
-        val ic = currentInputConnection ?: return
-        lastAutoSpaceAfterWordSuggestion = false
-        lastAutoSpaceAfterSentencePunct = false
-        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
-    }
+
 
     private fun onKeyFingerUp(state: PointerState) {
         state.longPressRunnable?.let { handler.removeCallbacks(it) }
