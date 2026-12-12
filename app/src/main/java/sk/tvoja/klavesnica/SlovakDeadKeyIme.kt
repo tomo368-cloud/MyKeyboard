@@ -2632,9 +2632,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             val v2 = fetchGifsFromTenorV2(query, tenorKey)
             if (v2.isNotEmpty()) return v2
         }
-        val commons = fetchGifsFromWikimedia(query)
-        if (commons.isNotEmpty()) return commons
-        return fetchGifsFromPublicFeed(query)
+        return fetchGifsFromWikimedia(query)
     }
 
     private fun fetchGifsFromTenorV2(query: String, apiKey: String): List<GifItem> {
@@ -2687,54 +2685,68 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
 
     private fun fetchGifsFromWikimedia(query: String): List<GifItem> {
         val results = mutableListOf<GifItem>()
-        try {
-            val searchTerm = if (query.isBlank()) "reaction animation" else query
-            val gsr = URLEncoder.encode("filetype:gif $searchTerm", "UTF-8")
-            val endpoint = "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=$gsr&gsrlimit=24&prop=imageinfo&iiprop=url|mime&iiurlwidth=320&format=json"
-            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 8000
-                readTimeout = 8000
-                requestMethod = "GET"
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "MojaSKKlavesnica/3.9 (Android IME; sk.tvoja.klavesnica)")
-                setRequestProperty("Accept", "application/json")
-            }
-            val code = conn.responseCode
-            if (code == 200) {
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                val root = JSONObject(body)
-                val pages = root.optJSONObject("query")?.optJSONObject("pages")
-                if (pages != null) {
-                    val keys = pages.keys()
-                    while (keys.hasNext()) {
-                        val key = keys.next()
-                        val page = pages.optJSONObject(key) ?: continue
-                        val title = page.optString("title", "GIF")
-                            .removePrefix("File:")
-                            .substringBeforeLast('.')
-                        val iiArr = page.optJSONArray("imageinfo") ?: continue
-                        val info = iiArr.optJSONObject(0) ?: continue
-                        val mime = info.optString("mime", "")
-                        val fullUrl = info.optString("url", "").trim()
-                        if (fullUrl.isBlank()) continue
-                        if (!mime.contains("gif", ignoreCase = true) && !fullUrl.endsWith(".gif", ignoreCase = true)) continue
-                        val thumbUrl = info.optString("thumburl", "").trim().ifBlank { fullUrl }
-                        results.add(
-                            GifItem(
-                                id = "wm_$key",
-                                title = title.ifBlank { "GIF" },
-                                previewUrl = thumbUrl,
-                                fullGifUrl = fullUrl
-                            )
-                        )
-                    }
+        val searchQueries = if (query.isBlank()) {
+            listOf("filemime:image/gif animation", "animated reaction gif")
+        } else {
+            listOf("filemime:image/gif $query", "$query gif")
+        }
+
+        for (rawSearch in searchQueries) {
+            if (results.size >= 16) break
+            try {
+                val gsr = URLEncoder.encode(rawSearch, "UTF-8")
+                val endpoint = "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=$gsr&gsrlimit=30&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=320&format=json"
+                val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "MojaSKKlavesnica/3.9 (https://github.com/tomas/MyKeyboard; Android)")
+                    setRequestProperty("Accept", "application/json")
                 }
-            } else {
-                lastGifLoadError = "HTTP $code"
+                val code = conn.responseCode
+                if (code == 200) {
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    val root = JSONObject(body)
+                    val pages = root.optJSONObject("query")?.optJSONObject("pages")
+                    if (pages != null) {
+                        val keys = pages.keys()
+                        while (keys.hasNext()) {
+                            val key = keys.next()
+                            val page = pages.optJSONObject(key) ?: continue
+                            val title = page.optString("title", "GIF")
+                                .removePrefix("File:")
+                                .substringBeforeLast('.')
+                            val iiArr = page.optJSONArray("imageinfo") ?: continue
+                            val info = iiArr.optJSONObject(0) ?: continue
+                            val mime = info.optString("mime", "")
+                            val fullUrl = info.optString("url", "").trim()
+                            val byteSize = info.optLong("size", 0L)
+                            if (fullUrl.isBlank()) continue
+                            if (!mime.contains("gif", ignoreCase = true) && !fullUrl.endsWith(".gif", ignoreCase = true)) continue
+                            // Preskoč extrémne veľké súbory nad 8 MB kvôli rýchlemu vloženiu do chatu
+                            if (byteSize > 8_000_000L) continue
+                            val thumbUrl = info.optString("thumburl", "").trim().ifBlank { fullUrl }
+                            val itemId = "wm_$key"
+                            if (results.none { it.id == itemId }) {
+                                results.add(
+                                    GifItem(
+                                        id = itemId,
+                                        title = title.ifBlank { "GIF" },
+                                        previewUrl = thumbUrl,
+                                        fullGifUrl = fullUrl
+                                    )
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    lastGifLoadError = "Wikimedia HTTP $code"
+                }
+                conn.disconnect()
+            } catch (e: Exception) {
+                lastGifLoadError = "Wikimedia: ${e.javaClass.simpleName}"
             }
-            conn.disconnect()
-        } catch (e: Exception) {
-            lastGifLoadError = e.javaClass.simpleName
         }
         return results
     }
@@ -2915,7 +2927,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                 connectTimeout = 6000
                 readTimeout = 6000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "android:sk.tvoja.klavesnica:v3.9")
+                setRequestProperty("User-Agent", "MojaSKKlavesnica/3.9 (https://github.com/tomas/MyKeyboard; Android)")
             }
             val bmp = conn.inputStream.use { BitmapFactory.decodeStream(it) }
             conn.disconnect()
@@ -2940,7 +2952,7 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                         connectTimeout = 8000
                         readTimeout = 8000
                         instanceFollowRedirects = true
-                        setRequestProperty("User-Agent", "android:sk.tvoja.klavesnica:v3.9")
+                        setRequestProperty("User-Agent", "MojaSKKlavesnica/3.9 (https://github.com/tomas/MyKeyboard; Android)")
                     }
                     conn.inputStream.use { input ->
                         FileOutputStream(outFile).use { output ->
