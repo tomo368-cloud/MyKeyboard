@@ -2580,6 +2580,20 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         loadGifsForCurrentState(forceReload = false)
     }
 
+    @Volatile
+    private var lastGifLoadError: String = ""
+
+    private fun showGifStatus(message: String) {
+        val lbl = gifStatusLabel ?: return
+        val grid = gifGridContainer
+        if (grid != null && lbl.parent == null) {
+            grid.removeAllViews()
+            grid.addView(lbl)
+        }
+        lbl.visibility = View.VISIBLE
+        lbl.text = message
+    }
+
     private fun loadGifsForCurrentState(forceReload: Boolean) {
         val query = if (gifSearchQuery.isNotBlank()) {
             gifSearchQuery.trim()
@@ -2592,10 +2606,10 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             return
         }
 
-        gifStatusLabel?.visibility = View.VISIBLE
-        gifStatusLabel?.text = "Načítavam GIFy..."
+        showGifStatus("Načítavam GIFy...")
 
         gifExecutor.execute {
+            lastGifLoadError = ""
             val fetched = fetchGifsFromTenor(query)
             handler.post {
                 if (currentMode != PanelMode.GIF) return@post
@@ -2604,8 +2618,8 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                     cachedGifItems = fetched
                     renderGifGrid(fetched)
                 } else {
-                    gifStatusLabel?.visibility = View.VISIBLE
-                    gifStatusLabel?.text = "Nepodarilo sa načítať GIFy (skontroluj pripojenie k internetu)"
+                    val reason = lastGifLoadError.ifBlank { "žiadne výsledky alebo blokovaná sieť" }
+                    showGifStatus("Nepodarilo sa načítať GIFy ($reason)")
                 }
             }
         }
@@ -2618,6 +2632,8 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             val v2 = fetchGifsFromTenorV2(query, tenorKey)
             if (v2.isNotEmpty()) return v2
         }
+        val commons = fetchGifsFromWikimedia(query)
+        if (commons.isNotEmpty()) return commons
         return fetchGifsFromPublicFeed(query)
     }
 
@@ -2635,9 +2651,10 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                 connectTimeout = 7000
                 readTimeout = 7000
                 requestMethod = "GET"
-                setRequestProperty("User-Agent", "MojaSKKlavesnica/3.9 Android")
+                setRequestProperty("User-Agent", "MojaSKKlavesnica/3.9 (Android)")
             }
-            if (conn.responseCode == 200) {
+            val code = conn.responseCode
+            if (code == 200) {
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 val root = JSONObject(body)
                 val arr = root.optJSONArray("results") ?: JSONArray()
@@ -2658,9 +2675,66 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
 
                     results.add(GifItem(id = id, title = title, previewUrl = previewUrl, fullGifUrl = fullUrl))
                 }
+            } else {
+                lastGifLoadError = "Tenor HTTP $code"
             }
             conn.disconnect()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            lastGifLoadError = "Tenor: ${e.javaClass.simpleName}"
+        }
+        return results
+    }
+
+    private fun fetchGifsFromWikimedia(query: String): List<GifItem> {
+        val results = mutableListOf<GifItem>()
+        try {
+            val searchTerm = if (query.isBlank()) "reaction animation" else query
+            val gsr = URLEncoder.encode("filetype:gif $searchTerm", "UTF-8")
+            val endpoint = "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=$gsr&gsrlimit=24&prop=imageinfo&iiprop=url|mime&iiurlwidth=320&format=json"
+            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8000
+                readTimeout = 8000
+                requestMethod = "GET"
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "MojaSKKlavesnica/3.9 (Android IME; sk.tvoja.klavesnica)")
+                setRequestProperty("Accept", "application/json")
+            }
+            val code = conn.responseCode
+            if (code == 200) {
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val root = JSONObject(body)
+                val pages = root.optJSONObject("query")?.optJSONObject("pages")
+                if (pages != null) {
+                    val keys = pages.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        val page = pages.optJSONObject(key) ?: continue
+                        val title = page.optString("title", "GIF")
+                            .removePrefix("File:")
+                            .substringBeforeLast('.')
+                        val iiArr = page.optJSONArray("imageinfo") ?: continue
+                        val info = iiArr.optJSONObject(0) ?: continue
+                        val mime = info.optString("mime", "")
+                        val fullUrl = info.optString("url", "").trim()
+                        if (fullUrl.isBlank()) continue
+                        if (!mime.contains("gif", ignoreCase = true) && !fullUrl.endsWith(".gif", ignoreCase = true)) continue
+                        val thumbUrl = info.optString("thumburl", "").trim().ifBlank { fullUrl }
+                        results.add(
+                            GifItem(
+                                id = "wm_$key",
+                                title = title.ifBlank { "GIF" },
+                                previewUrl = thumbUrl,
+                                fullGifUrl = fullUrl
+                            )
+                        )
+                    }
+                }
+            } else {
+                lastGifLoadError = "HTTP $code"
+            }
+            conn.disconnect()
+        } catch (e: Exception) {
+            lastGifLoadError = e.javaClass.simpleName
         }
         return results
     }
@@ -2671,12 +2745,12 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
             val encoded = URLEncoder.encode(query, "UTF-8")
             val endpoints = if (query.isBlank()) {
                 listOf(
-                    "https://www.reddit.com/r/reactiongifs/hot.json?limit=40&raw_json=1",
+                    "https://old.reddit.com/r/reactiongifs/hot.json?limit=40&raw_json=1",
                     "https://www.reddit.com/r/gifs/hot.json?limit=40&raw_json=1"
                 )
             } else {
                 listOf(
-                    "https://www.reddit.com/r/reactiongifs/search.json?q=$encoded&restrict_sr=1&sort=relevance&limit=40&raw_json=1",
+                    "https://old.reddit.com/r/reactiongifs/search.json?q=$encoded&restrict_sr=1&sort=relevance&limit=40&raw_json=1",
                     "https://www.reddit.com/r/gifs/search.json?q=$encoded&restrict_sr=1&sort=relevance&limit=40&raw_json=1"
                 )
             }
@@ -2688,10 +2762,11 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                     readTimeout = 7000
                     requestMethod = "GET"
                     instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "android:sk.tvoja.klavesnica:v3.9 (by /u/moja_klavesnica)")
+                    setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36")
                     setRequestProperty("Accept", "application/json")
                 }
-                if (conn.responseCode == 200) {
+                val code = conn.responseCode
+                if (code == 200) {
                     val body = conn.inputStream.bufferedReader().use { it.readText() }
                     val root = JSONObject(body)
                     val children = root.optJSONObject("data")?.optJSONArray("children") ?: JSONArray()
@@ -2729,10 +2804,15 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
                             results.add(GifItem(id = id, title = title, previewUrl = finalPreview, fullGifUrl = rawUrl))
                         }
                     }
+                } else if (lastGifLoadError.isBlank()) {
+                    lastGifLoadError = "HTTP $code"
                 }
                 conn.disconnect()
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (lastGifLoadError.isBlank()) {
+                lastGifLoadError = e.javaClass.simpleName
+            }
         }
         return results
     }
