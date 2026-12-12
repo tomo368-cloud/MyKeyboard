@@ -42,7 +42,7 @@ class SettingsActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "Moja SK Klávesnica v3.6"
+            text = "Moja SK Klávesnica v3.8"
             textSize = 24f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -129,6 +129,7 @@ class SettingsActivity : Activity() {
             options = listOf(
                 "up" to "Nahor (↑)",
                 "down" to "Nadol (↓)",
+                "both" to "Oba (↕)",
                 "off" to "Vypnuté"
             ),
             selectedKey = currentSwipeDir,

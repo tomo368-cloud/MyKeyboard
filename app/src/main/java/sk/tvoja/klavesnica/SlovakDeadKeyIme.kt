@@ -9,8 +9,10 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -24,14 +26,17 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.text.InputType
 import android.text.TextUtils
+import android.util.LruCache
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputContentInfo
 import android.view.inputmethod.InputMethodManager
@@ -41,30 +46,26 @@ import android.view.textservice.SuggestionsInfo
 import android.view.textservice.TextInfo
 import android.view.textservice.TextServicesManager
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import org.json.JSONArray
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.view.inputmethod.ExtractedTextRequest
 import androidx.core.content.FileProvider
 import androidx.core.view.inputmethod.EditorInfoCompat
 import androidx.core.view.inputmethod.InputConnectionCompat
 import androidx.core.view.inputmethod.InputContentInfoCompat
+import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.util.concurrent.Executors
 import java.util.Locale
+import java.util.concurrent.Executors
 import kotlin.math.abs
 
 class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerSessionListener {
@@ -94,21 +95,21 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
     private var isShifted = false
     private var isCapsLock = false
     private var pendingDeadKey: String? = null
-    private var selectedEmojiCategory = 0
+    private var selectedEmojiCategory = 1 // 0 = Nedávne, 1 = Smajlíky
 
     private var cachedLongPressMs = 185L
     private var cachedRadiusPx = 20f
     private var cachedAutoSpacePunctuation = true
-    private var cachedSwipeDiacriticDir = "up" // "up", "down", "off"
+    private var cachedSwipeDiacriticDir = "up" // "up", "down", "both", "off"
     private var cachedSpellSuggestions = true
     private var cachedAutoCorrectSpace = false
     private var cachedKeyPreviewPopup = true
     private var cachedShowDeadKeys = false
     private var cachedSplitOnUnfolded = true
     private var cachedSplitGapPx = 140
-    private var swipeThresholdPx = 56f
-    private var trackpadStepXPx = 36f
-    private var trackpadStepYPx = 48f
+    private var swipeThresholdPx = 42f
+    private var trackpadStepXPx = 20f
+    private var trackpadStepYPx = 46f
 
     private var lastAutoSpaceAfterSentencePunct = false
     private var lastAutoSpaceAfterWordSuggestion = false
@@ -139,14 +140,14 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         val id: String,
         val title: String,
         val previewUrl: String,
-        val fullGifUrl: String,
-        val fallbackTag: String? = null
+        val fullGifUrl: String
     )
 
     private var shiftButtonRef: Button? = null
     private val spaceButtonRefs = mutableListOf<Button>()
 
     private val gifExecutor = Executors.newFixedThreadPool(4)
+    private val emojiExecutor = Executors.newSingleThreadExecutor()
     private var selectedGifCategory = 0
     private var gifSearchQuery = ""
     private var gifSearchInputActive = false
@@ -154,6 +155,12 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
     private var lastLoadedGifKey = ""
     private var gifStatusLabel: TextView? = null
     private var gifGridContainer: LinearLayout? = null
+    private var gifSearchBoxText: TextView? = null
+    private val gifThumbCache = LruCache<String, Bitmap>(64)
+
+    private val recentEmojis = mutableListOf<String>()
+    @Volatile
+    private var filteredEmojiCategories: List<Pair<String, List<String>>>? = null
 
     private val charButtons = mutableListOf<Pair<String, Button>>()
     private val activeKeyEntries = mutableListOf<KeyEntry>()
@@ -233,7 +240,8 @@ class SlovakDeadKeyIme : InputMethodService(), SpellCheckerSession.SpellCheckerS
         "z" to listOf("ž"),
         "." to listOf("?", "!")
     )
-private val letterRowsCompact = listOf(
+
+    private val letterRowsCompact = listOf(
         listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
         listOf("q", "w", "e", "r", "t", "z", "u", "i", "o", "p"),
         listOf("a", "s", "d", "f", "g", "h", "j", "k", "l"),
@@ -278,9 +286,19 @@ private val letterRowsCompact = listOf(
         listOf("^", "¨", "*", "\"", "'", "SPLIT_GAP", ":", ";", "!", "?", "DEL"),
         listOf("ABC", ",", "SPACE", ".", "ENTER")
     )
+
+    private val gifCategories = listOf(
+        "🔥 Trend" to "",
+        "😂 Smiech" to "laugh funny",
+        "❤️ Láska" to "love heart",
+        "👍 Súhlas" to "thumbs up yes ok",
+        "🎉 Párty" to "party celebration",
+        "😢 Smútok" to "sad cry",
+        "😮 Wau" to "wow shocked",
+        "🐱 Zvieratá" to "cute cat dog"
     )
 
-    private val emojiCategories = listOf(
+    private val rawEmojiCategories = listOf(
         "😀" to listOf(
             "😀", "😃", "😄", "😁", "😆", "😅", "🤣", "😂",
             "🙂", "🙃", "🫠", "😉", "😊", "😇", "🥰", "😍",
@@ -288,16 +306,17 @@ private val letterRowsCompact = listOf(
             "😛", "😜", "🤪", "😝", "🤑", "🤗", "🤭", "🫢",
             "🫣", "🤫", "🤔", "🫡", "🤐", "🤨", "😐", "😑",
             "😶", "🫥", "😶‍🌫️", "😏", "😒", "🙄", "😬", "😮‍💨",
-            "🤥", "🫨", "😌", "😔", "😪", "🤤", "😴", "😷",
-            "🤒", "🤕", "🤢", "🤮", "🤧", "🥵", "🥶", "🥴",
-            "😵", "😵‍💫", "🤯", "🤠", "🥳", "🥸", "😎", "🤓",
-            "🧐", "😕", "🫤", "😟", "🙁", "☹️", "😮", "😯",
-            "😲", "😳", "🥺", "🥹", "😦", "😧", "😨", "😰",
-            "😥", "😢", "😭", "😱", "😖", "😣", "😞", "😓",
-            "😩", "😫", "🥱", "😤", "😡", "😠", "🤬", "😈",
-            "👿", "💀", "☠️", "💩", "🤡", "👹", "👺", "👻",
-            "👽", "👾", "🤖", "😺", "😸", "😹", "😻", "😼",
-            "😽", "🙀", "😿", "😾"
+            "🤥", "🫨", "🙂‍↔️", "🙂‍↕️", "😌", "😔", "😪", "🤤",
+            "😴", "🫩", "😷", "🤒", "🤕", "🤢", "🤮", "🤧",
+            "🥵", "🥶", "🥴", "😵", "😵‍💫", "🤯", "🤠", "🥳",
+            "🥸", "😎", "🤓", "🧐", "😕", "🫤", "😟", "🙁",
+            "☹️", "😮", "😯", "😲", "😳", "🥺", "🥹", "😦",
+            "😧", "😨", "😰", "😥", "😢", "😭", "😱", "😖",
+            "😣", "😞", "😓", "😩", "😫", "🥱", "😤", "😡",
+            "😠", "🤬", "😈", "👿", "💀", "☠️", "💩", "🤡",
+            "👹", "👺", "👻", "👽", "👾", "🤖", "😺", "😸",
+            "😹", "😻", "😼", "😽", "🙀", "😿", "😾", "🙈",
+            "🙉", "🙊"
         ),
         "👋" to listOf(
             "👋", "🤚", "🖐️", "✋", "🖖", "🫱", "🫲", "🫳",
@@ -308,27 +327,45 @@ private val letterRowsCompact = listOf(
             "✍️", "💅", "🤳", "💪", "🦾", "🦿", "🦵", "🦶",
             "👂", "🦻", "👃", "🧠", "🫀", "🫁", "🦷", "🦴",
             "👀", "👁️", "👅", "👄", "🫦", "👶", "🧒", "👦",
-            "👧", "🧑", "👱", "👨", "🧔", "👩", "🧓", "👴",
-            "👵", "🙍", "🙎", "🙅", "🙆", "💁", "🙋", "🧏",
-            "🙇", "🤦", "🤷", "👮", "🕵️", "💂", "🥷", "👷",
-            "🫅", "🤴", "👸", "👳", "👲", "🧕", "🤵", "👰",
-            "🤰", "🤱", "👼", "🎅", "🤶", "🦸", "🦹", "🧙",
-            "🧚", "🧛", "🧜", "🧝", "🧞", "🧟", "🧌", "💆",
-            "💇", "🚶", "🧍", "🧎", "🏃", "💃", "🕺", "🕴️",
-            "👯", "🧖", "🧗", "🤺", "🏇", "⛷️", "🏂", "🏌️",
-            "🏄", "🚣", "🏊", "⛹️", "🏋️", "🚴", "🚵", "🤸",
-            "🤼", "🤽", "🤾", "🤹", "🧘", "🛀", "🛌", "👫",
-            "👬", "👭", "💏", "💑", "👪"
+            "👧", "🧑", "👱", "👨", "🧔", "🧔‍♂️", "🧔‍♀️", "👨‍🦰",
+            "👨‍🦱", "👨‍🦳", "👨‍🦲", "👩", "👩‍🦰", "👩‍🦱", "👩‍🦳", "👩‍🦲",
+            "🧓", "👴", "👵", "🙍", "🙍‍♂️", "🙍‍♀️", "🙎", "🙎‍♂️",
+            "🙎‍♀️", "🙅", "🙅‍♂️", "🙅‍♀️", "🙆", "🙆‍♂️", "🙆‍♀️", "💁",
+            "💁‍♂️", "💁‍♀️", "🙋", "🙋‍♂️", "🙋‍♀️", "🧏", "🧏‍♂️", "🧏‍♀️",
+            "🙇", "🙇‍♂️", "🙇‍♀️", "🤦", "🤦‍♂️", "🤦‍♀️", "🤷", "🤷‍♂️",
+            "🤷‍♀️", "👮", "👮‍♂️", "👮‍♀️", "🕵️", "🕵️‍♂️", "🕵️‍♀️", "💂",
+            "💂‍♂️", "💂‍♀️", "🥷", "👷", "👷‍♂️", "👷‍♀️", "🫅", "🤴",
+            "👸", "👳", "👳‍♂️", "👳‍♀️", "👲", "🧕", "🤵", "🤵‍♂️",
+            "🤵‍♀️", "👰", "👰‍♂️", "👰‍♀️", "🤰", "🫃", "🫄", "🤱",
+            "👩‍🍼", "👨‍🍼", "🧑‍🍼", "👼", "🎅", "🤶", "🧑‍🎄", "🦸",
+            "🦸‍♂️", "🦸‍♀️", "🦹", "🦹‍♂️", "🦹‍♀️", "🧙", "🧙‍♂️", "🧙‍♀️",
+            "🧚", "🧚‍♂️", "🧚‍♀️", "🧛", "🧛‍♂️", "🧛‍♀️", "🧜", "🧜‍♂️",
+            "🧜‍♀️", "🧝", "🧝‍♂️", "🧝‍♀️", "🧞", "🧞‍♂️", "🧞‍♀️", "🧟",
+            "🧟‍♂️", "🧟‍♀️", "🧌", "💆", "💆‍♂️", "💆‍♀️", "💇", "💇‍♂️",
+            "💇‍♀️", "🚶", "🚶‍♂️", "🚶‍♀️", "🚶‍➡️", "🧍", "🧍‍♂️", "🧍‍♀️",
+            "🧎", "🧎‍♂️", "🧎‍♀️", "🧑‍🦯", "👨‍🦯", "👩‍🦯", "🧑‍🦼", "👨‍🦼",
+            "👩‍🦼", "🧑‍🦽", "👨‍🦽", "👩‍🦽", "🏃", "🏃‍♂️", "🏃‍♀️", "🏃‍➡️",
+            "💃", "🕺", "🕴️", "👯", "👯‍♂️", "👯‍♀️", "🧖", "🧖‍♂️",
+            "🧖‍♀️", "🧗", "🧗‍♂️", "🧗‍♀️", "🤺", "🏇", "⛷️", "🏂",
+            "🏌️", "🏌️‍♂️", "🏌️‍♀️", "🏄", "🏄‍♂️", "🏄‍♀️", "🚣", "🚣‍♂️",
+            "🚣‍♀️", "🏊", "🏊‍♂️", "🏊‍♀️", "⛹️", "⛹️‍♂️", "⛹️‍♀️", "🏋️",
+            "🏋️‍♂️", "🏋️‍♀️", "🚴", "🚴‍♂️", "🚴‍♀️", "🚵", "🚵‍♂️", "🚵‍♀️",
+            "🤸", "🤸‍♂️", "🤸‍♀️", "🤼", "🤼‍♂️", "🤼‍♀️", "🤽", "🤽‍♂️",
+            "🤽‍♀️", "🤾", "🤾‍♂️", "🤾‍♀️", "🤹", "🤹‍♂️", "🤹‍♀️", "🧘",
+            "🧘‍♂️", "🧘‍♀️", "🛀", "🛌", "🧑‍🤝‍🧑", "👭", "👫", "👬",
+            "💏", "💑", "👨‍👩‍👦", "👨‍👩‍👧", "👨‍👩‍👧‍👦", "👨‍👩‍👦‍👦", "👨‍👩‍👧‍👧", "👪"
         ),
         "❤️" to listOf(
             "❤️", "🩷", "🧡", "💛", "💚", "💙", "🩵", "💜",
             "🤎", "🖤", "🩶", "🤍", "💔", "❤️‍🔥", "❤️‍🩹", "❣️",
             "💕", "💞", "💓", "💗", "💖", "💘", "💝", "💟",
-            "☮️", "✝️", "☪️", "🕉️", "☸️", "✡️", "🔯", "🕎",
-            "☯️", "☦️", "🛐", "⛎", "♈", "♉", "♊", "♋",
-            "♌", "♍", "♎", "♏", "♐", "♑", "♒", "♓",
-            "💋", "💌", "💐", "🌹", "🥀", "🌺", "🌷", "🌸",
-            "💮", "🪷", "🏵️", "🌻", "🌼", "💍", "💎", "💒"
+            "☮️", "✝️", "☪️", "🕉️", "☸️", "🪯", "✡️", "🔯",
+            "🕎", "☯️", "☦️", "🛐", "⛎", "♈", "♉", "♊",
+            "♋", "♌", "♍", "♎", "♏", "♐", "♑", "♒",
+            "♓", "💋", "💌", "💐", "🌹", "🥀", "🌺", "🌷",
+            "🌸", "💮", "🪷", "🏵️", "🌻", "🌼", "💍", "💎",
+            "💒", "💯", "💢", "💥", "💫", "💦", "💨", "🕳️",
+            "💬", "👁️‍🗨️", "🗨️", "🗯️", "💭", "💤"
         ),
         "🐶" to listOf(
             "🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼",
@@ -345,47 +382,56 @@ private val letterRowsCompact = listOf(
             "🐑", "🦙", "🐐", "🦌", "🐕", "🐩", "🦮", "🐕‍🦺",
             "🐈", "🐈‍⬛", "🪶", "🐓", "🦃", "🦤", "🦚", "🦜",
             "🦢", "🦩", "🕊️", "🐇", "🦝", "🦨", "🦡", "🦫",
-            "🦦", "🦥", "🐁", "🐀", "🐿️", "🦔", "🌲", "🌳",
+            "🦦", "🦥", "🐁", "🐀", "🐿️", "🦔", "🐾", "🐉",
+            "🐲", "🐦‍⬛", "🪿", "🐦‍🔥", "🌵", "🎄", "🌲", "🌳",
             "🌴", "🪵", "🌱", "🌿", "☘️", "🍀", "🎍", "🪴",
-            "🎋", "🍃", "🍂", "🍁", "🍄", "🐚", "🪨", "🌾",
-            "☀️", "🌤️", "⛅", "🌥️", "☁️", "🌦️", "🌧️", "⛈️",
-            "🌩️", "🌨️", "❄️", "☃️", "⛄", "🌬️", "💨", "🌪️",
-            "🌫️", "🌈", "☔", "⚡", "🔥", "💧", "🌊", "🌍",
-            "🌕", "🌖", "🌗", "🌘", "🌑", "🌒", "🌓", "🌔",
-            "🌙", "⭐", "🌟", "✨", "☄️"
+            "🎋", "🍃", "🍂", "🍁", "🪺", "🪹", "🍄", "🍄‍🟫",
+            "🐚", "🪸", "🪼", "🪨", "🌾", "💐", "🌷", "🌹",
+            "🥀", "🪷", "🌺", "🌸", "🌼", "🌻", "🌞", "🌝",
+            "🌛", "🌜", "🌚", "🌕", "🌖", "🌗", "🌘", "🌑",
+            "🌒", "🌓", "🌔", "🌙", "🌎", "🌍", "🌏", "🪐",
+            "💫", "⭐", "🌟", "✨", "⚡", "☄️", "💥", "🔥",
+            "🌪️", "🌈", "☀️", "🌤️", "⛅", "🌥️", "☁️", "🌦️",
+            "🌧️", "⛈️", "🌩️", "🌨️", "❄️", "☃️", "⛄", "🌬️",
+            "💨", "💧", "💦", "🫧", "☔", "☂️", "🌊"
         ),
         "🍕" to listOf(
-            "🍏", "🍎", "🍐", "🍊", "🍋", "🍌", "🍉", "🍇",
-            "🍓", "🫐", "🍈", "🍒", "🍑", "🥭", "🍍", "🥥",
-            "🥝", "🍅", "🍆", "🥑", "🥦", "🥬", "🥒", "🌶️",
-            "🫑", "🌽", "🥕", "🫒", "🧄", "🧅", "🥔", "🍠",
-            "🥐", "🥯", "🍞", "🥖", "🥨", "🧀", "🥚", "🍳",
-            "🧈", "🥞", "🧇", "🥓", "🥩", "🍗", "🍖", "🦴",
-            "🌭", "🍔", "🍟", "🍕", "🫓", "🥪", "🥙", "🧆",
-            "🌮", "🌯", "🫔", "🥗", "🥘", "🫕", "🥫", "🍝",
-            "🍜", "🍲", "🍛", "🍣", "🍱", "🥟", "🦪", "🍤",
-            "🍙", "🍚", "🍘", "🍥", "🥠", "🥮", "🍢", "🍡",
-            "🍧", "🍨", "🍦", "🥧", "🧁", "🍰", "🎂", "🍮",
-            "🍭", "🍬", "🍫", "🍿", "🍩", "🍪", "🌰", "🥜",
-            "🍯", "🥛", "🍼", "🫖", "☕", "🍵", "🧃", "🥤",
-            "🧋", "🍶", "🍺", "🍻", "🥂", "🍷", "🥃", "🍸",
-            "🍹", "🧉", "🍾", "🧊", "🥄", "🍴", "🍽️", "🥣"
+            "🍏", "🍎", "🍐", "🍊", "🍋", "🍋‍🟩", "🍌", "🍉",
+            "🍇", "🍓", "🫐", "🍈", "🍒", "🍑", "🥭", "🍍",
+            "🥥", "🥝", "🍅", "🍆", "🥑", "🥦", "🥬", "🥒",
+            "🌶️", "🫑", "🌽", "🥕", "🫒", "🧄", "🧅", "🥔",
+            "🍠", "🫚", "🫛", "🫘", "🌰", "🥜", "🍞", "🥐",
+            "🥖", "🫓", "🥨", "🥯", "🥞", "🧇", "🧀", "🍖",
+            "🍗", "🥩", "🥓", "🍔", "🍟", "🍕", "🌭", "🥪",
+            "🌮", "🌯", "🫔", "🥙", "🧆", "🥚", "🍳", "🥘",
+            "🍲", "🫕", "🥣", "🥗", "🍿", "🧈", "🧂", "🥫",
+            "🍱", "🍘", "🍙", "🍚", "🍛", "🍜", "🍝", "🍠",
+            "🍢", "🍣", "🍤", "🍥", "🥮", "🍡", "🥟", "🥠",
+            "🥡", "🦀", "🦞", "🦐", "🦑", "🦪", "🍦", "🍧",
+            "🍨", "🍩", "🍪", "🎂", "🍰", "🧁", "🥧", "🍫",
+            "🍬", "🍭", "🍮", "🍯", "🍼", "🥛", "☕", "🫖",
+            "🍵", "🍶", "🍾", "🍷", "🍸", "🍹", "🍺", "🍻",
+            "🥂", "🥃", "🫗", "🥤", "🧋", "🧃", "🧉", "🧊",
+            "🥢", "🍽️", "🍴", "🥄", "🔪", "🫙", "🏺"
         ),
         "🚗" to listOf(
             "🚗", "🚕", "🚙", "🚌", "🚎", "🏎️", "🚓", "🚑",
             "🚒", "🚐", "🛻", "🚚", "🚛", "🚜", "🦯", "🦽",
             "🦼", "🛴", "🚲", "🛵", "🏍️", "🛺", "🚨", "🚔",
-            "🚍", "🚘", "🚖", "🚡", "🚠", "🚟", "🚃", "🚋",
-            "🚞", "🚝", "🚄", "🚅", "🚈", "🚂", "🚆", "🚇",
-            "🚊", "🚉", "✈️", "🛫", "🛬", "🛩️", "💺", "🛰️",
-            "🚀", "🛸", "🚁", "🛶", "⛵", "🚤", "🛥️", "🛳️",
-            "⛴️", "🚢", "⚓", "🪝", "⛽", "🚧", "🚦", "🚥",
-            "🚏", "🗺️", "🗿", "🗽", "🗼", "🏰", "🏯", "🏟️",
-            "🎡", "🎢", "🎠", "⛲", "⛱️", "🏖️", "🏝️", "🏜️",
-            "🌋", "⛰️", "🏔️", "🗻", "🏕️", "⛺", "🏠", "🏡",
-            "🏘️", "🏚️", "🏗️", "🏭", "🏢", "🏬", "🏣", "🏤",
-            "🏥", "🏦", "🏨", "🏪", "🏫", "🏩", "💒", "🏛️",
-            "⛪", "🕌", "🕍", "🛕", "🕋", "⛩️", "🛤️", "🛣️"
+            "🚍", "🚘", "🚖", "🛞", "🚡", "🚠", "🚟", "🚃",
+            "🚋", "🚞", "🚝", "🚄", "🚅", "🚈", "🚂", "🚆",
+            "🚇", "🚊", "🚉", "✈️", "🛫", "🛬", "🛩️", "💺",
+            "🛰️", "🚀", "🛸", "🚁", "🛶", "⛵", "🚤", "🛥️",
+            "🛳️", "⛴️", "🚢", "⚓", "🛟", "🪝", "⛽", "🚧",
+            "🚦", "🚥", "🚏", "🗺️", "🗿", "🗽", "🗼", "🏰",
+            "🏯", "🏟️", "🎡", "🎢", "🎠", "⛲", "⛱️", "🏖️",
+            "🏝️", "🏜️", "🌋", "⛰️", "🏔️", "🗻", "🏕️", "⛺",
+            "🛖", "🏠", "🏡", "🏘️", "🏚️", "🏗️", "🏭", "🏢",
+            "🏬", "🏣", "🏤", "🏥", "🏦", "🏨", "🏪", "🏫",
+            "🏩", "💒", "🏛️", "⛪", "🕌", "🕍", "🛕", "🕋",
+            "⛩️", "🛤️", "🛣️", "🗾", "🎑", "🏞️", "🌅", "🌄",
+            "🌠", "🎇", "🎆", "🌇", "🌆", "🏙️", "🌃", "🌌",
+            "🌉", "🌁"
         ),
         "⚽" to listOf(
             "⚽", "🏀", "🏈", "⚾", "🥎", "🎾", "🏐", "🏉",
@@ -398,8 +444,9 @@ private val letterRowsCompact = listOf(
             "🏅", "🎖️", "🏵️", "🎗️", "🎫", "🎟️", "🎪", "🤹",
             "🎭", "🩰", "🎨", "🎬", "🎤", "🎧", "🎼", "🎹",
             "🥁", "🪘", "🎷", "🎺", "🪗", "🎸", "🪕", "🎻",
-            "🎲", "♟️", "🎯", "🎳", "🎮", "🎰", "🧩", "🎉",
-            "🎊", "🎈", "🎂", "🎁", "🎀", "🎆", "🎇", "🧨"
+            "🪇", "🪈", "🎲", "♟️", "🎯", "🎳", "🎮", "🎰",
+            "🧩", "🎉", "🎊", "🎈", "🎂", "🎁", "🎀", "🎆",
+            "🎇", "🧨", "🪩", "🪄", "🎏", "🎐", "🧧", "🎎"
         ),
         "📱" to listOf(
             "⌚", "📱", "📲", "💻", "⌨️", "🖥️", "🖨️", "🖱️",
@@ -407,18 +454,19 @@ private val letterRowsCompact = listOf(
             "📷", "📸", "📹", "🎥", "📽️", "🎞️", "📞", "☎️",
             "📟", "📠", "📺", "📻", "🎙️", "🎚️", "🎛️", "🧭",
             "⏱️", "⏲️", "⏰", "🕰️", "⌛", "⏳", "📡", "🔋",
-            "🔌", "💡", "🔦", "🕯️", "🪔", "🧯", "🛢️", "💸",
-            "💵", "💴", "💶", "💷", "🪙", "💰", "💳", "🪪",
-            "💎", "⚖️", "🪜", "🧰", "🪛", "🔧", "🔨", "⚒️",
-            "🛠️", "⛏️", "🪚", "🔩", "⚙️", "🪤", "🧱", "⛓️",
-            "🧲", "🔫", "💣", "🧨", "🪓", "🔪", "🗡️", "⚔️",
-            "🛡️", "🚬", "⚰️", "🪦", "⚱️", "🏺", "🔮", "📿",
-            "🧿", "💈", "⚗️", "🔭", "🔬", "🕳️", "🩹", "🩺",
-            "💊", "💉", "🩸", "🧬", "🦠", "🧫", "🧪", "🌡️",
-            "🧹", "🪠", "🧺", "🧻", "🚽", "🚰", "🚿", "🛁",
-            "🛀", "🧼", "🪥", "🪒", "🧽", "🪣", "🧴", "🛎️",
-            "🔑", "🗝️", "🚪", "🪑", "🛋️", "🛏️", "🛌", "🧸",
-            "🖼️", "🛍️", "🛒", "🎁", "🎈", "🎏", "🎀", "🎊",
+            "🪫", "🔌", "💡", "🔦", "🕯️", "🪔", "🧯", "🛢️",
+            "💸", "💵", "💴", "💶", "💷", "🪙", "💰", "💳",
+            "🪪", "💎", "⚖️", "🪜", "🧰", "🪛", "🔧", "🔨",
+            "⚒️", "🛠️", "⛏️", "🪚", "🔩", "⚙️", "🪤", "🧱",
+            "⛓️", "⛓️‍💥", "🧲", "🔫", "💣", "🧨", "🪓", "🔪",
+            "🗡️", "⚔️", "🛡️", "🚬", "⚰️", "🪦", "⚱️", "🏺",
+            "🔮", "📿", "🧿", "🪬", "💈", "⚗️", "🔭", "🔬",
+            "🕳️", "🩹", "🩺", "💊", "💉", "🩸", "🧬", "🦠",
+            "🧫", "🧪", "🌡️", "🧹", "🪠", "🧺", "🧻", "🚽",
+            "🚰", "🚿", "🛁", "🛀", "🧼", "🪥", "🪒", "🧽",
+            "🪣", "🧴", "🛎️", "🔑", "🗝️", "🚪", "🪑", "🛋️",
+            "🛏️", "🛌", "🧸", "🪆", "🖼️", "🪞", "🪟", "🛍️",
+            "🛒", "🎁", "🎈", "🎏", "🎀", "🪄", "🪅", "🎊",
             "🎉", "🎎", "🏮", "🎐", "🧧", "✉️", "📩", "📨",
             "📧", "💌", "📥", "📤", "📦", "🏷️", "🪧", "📪",
             "📫", "📬", "📭", "📮", "📯", "📜", "📃", "📄",
@@ -456,11 +504,11 @@ private val letterRowsCompact = listOf(
             "⬜", "🟫", "🔈", "🔇", "🔉", "🔊", "🔔", "🔕",
             "📣", "📢", "💬", "💭", "🗯️", "♠️", "♣️", "♥️",
             "♦️", "🃏", "🎴", "🀄", "🕐", "🕑", "🕒", "🕓",
+            "🕔", "🕕", "🕖", "🕗", "🕘", "🕙", "🕚", "🕛",
             "🇸🇰", "🇨🇿", "🇪🇺", "🇺🇸", "🇬🇧", "🇩🇪", "🇦🇹", "🇵🇱",
             "🇭🇺", "🇺🇦", "🇮🇹", "🇪🇸", "🇫🇷", "🇭🇷", "🇬🇷", "🇨🇭",
-            "🇸🇪", "🇳🇴", "🇨🇦", "🇦🇺", "🇯🇵", "🇰🇷", "🇧🇷", "🏁"
-        )
-    )
+            "🇸🇪", "🇳🇴", "🇨🇦", "🇦🇺", "🇯🇵", "🇰🇷", "🇧🇷", "🏁",
+            "🚩", "🎌", "🏴", "🏳️", "🏳️‍🌈", "🏳️‍⚧️", "🏴‍☠️"
         )
     )
 
@@ -468,6 +516,8 @@ private val letterRowsCompact = listOf(
         super.onCreate()
         typoEngine = SlovakTypoEngine(this)
         loadClipboardHistory()
+        loadRecentEmojis()
+        prepareSupportedEmojisAsync()
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager?.addPrimaryClipChangedListener(clipListener)
         initSpellChecker()
@@ -481,6 +531,61 @@ private val letterRowsCompact = listOf(
         altPopup?.dismiss()
         hideKeyPreview()
         super.onDestroy()
+    }
+
+    private fun prepareSupportedEmojisAsync() {
+        emojiExecutor.execute {
+            try {
+                val paint = Paint()
+                val filtered = rawEmojiCategories.map { (icon, items) ->
+                    val supported = items.filter { glyph ->
+                        try {
+                            paint.hasGlyph(glyph)
+                        } catch (_: Exception) {
+                            true
+                        }
+                    }
+                    icon to supported.ifEmpty { items }
+                }
+                filteredEmojiCategories = filtered
+            } catch (_: Exception) {
+                filteredEmojiCategories = rawEmojiCategories
+            }
+        }
+    }
+
+    private fun getActiveEmojiCategories(): List<Pair<String, List<String>>> {
+        val base = filteredEmojiCategories ?: rawEmojiCategories
+        val recents = if (recentEmojis.isNotEmpty()) {
+            recentEmojis.toList()
+        } else {
+            listOf("😀", "😂", "🥰", "😍", "🤣", "😊", "🙏", "❤️", "👍", "🔥", "🎉", "😭", "😘", "👌", "😎", "🥳")
+        }
+        return listOf("🕒" to recents) + base
+    }
+
+    private fun addRecentEmoji(emoji: String) {
+        recentEmojis.remove(emoji)
+        recentEmojis.add(0, emoji)
+        while (recentEmojis.size > 32) {
+            recentEmojis.removeAt(recentEmojis.lastIndex)
+        }
+        val arr = JSONArray()
+        recentEmojis.forEach { arr.put(it) }
+        getPrefs().edit().putString("recent_emojis_json", arr.toString()).apply()
+    }
+
+    private fun loadRecentEmojis() {
+        recentEmojis.clear()
+        val raw = getPrefs().getString("recent_emojis_json", null) ?: return
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val item = arr.getString(i)
+                if (item.isNotEmpty()) recentEmojis.add(item)
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun initSpellChecker() {
@@ -501,6 +606,15 @@ private val letterRowsCompact = listOf(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                addOnLayoutChangeListener { v, left, top, right, bottom, _, _, _, _ ->
+                    val w = right - left
+                    val h = bottom - top
+                    if (w > 0 && h > 0) {
+                        v.systemGestureExclusionRects = listOf(Rect(0, 0, w, h))
+                    }
+                }
+            }
         }
         buildKeyboard()
         return rootLayout
@@ -513,6 +627,7 @@ private val letterRowsCompact = listOf(
         lastAutoSpaceAfterSentencePunct = false
         lastAutoSpaceAfterWordSuggestion = false
         spaceTrackpadHintActive = false
+        gifSearchInputActive = false
         lastAutoCorrectedOriginal = null
         lastAutoCorrectedReplacement = null
         suppressedAutoCorrectWord = null
@@ -603,7 +718,11 @@ private val letterRowsCompact = listOf(
         charButtons.clear()
         activeKeyEntries.clear()
         shiftButtonRef = null
+        spaceButtonRefs.clear()
         keyGridContainer = null
+        gifGridContainer = null
+        gifStatusLabel = null
+        gifSearchBoxText = null
 
         val prefs = getPrefs()
         val density = resources.displayMetrics.density
@@ -622,9 +741,12 @@ private val letterRowsCompact = listOf(
         cachedShowDeadKeys = prefs.getBoolean("show_dead_keys", false)
         cachedSplitOnUnfolded = prefs.getBoolean("split_on_unfolded", true)
         cachedSplitGapPx = (prefs.getInt("split_gap_dp", 52) * density).toInt()
-        swipeThresholdPx = 28f * density
-        trackpadStepXPx = 13f * density
-        trackpadStepYPx = 20f * density
+
+        // Symetrický a rýchly prah pre posun nahor aj nadol (20 dp)
+        swipeThresholdPx = 20f * density
+        // Jemný krok posunu kurzora po medzerníku (štýl Samsung klávesnice)
+        trackpadStepXPx = 9.5f * density
+        trackpadStepYPx = 24f * density
 
         val isUnfoldedWide = resources.configuration.screenWidthDp >= 580
         val useSplitLayout = cachedSplitOnUnfolded && isUnfoldedWide
@@ -648,6 +770,7 @@ private val letterRowsCompact = listOf(
                 buildMultiTouchKeyGrid(activeSymbolRows, keyHeightPx, gapPx, cachedRadiusPx, useSplitLayout)
             }
             PanelMode.EMOJI -> buildEmojiPanel(keyHeightPx, gapPx, cachedRadiusPx)
+            PanelMode.GIF -> buildGifPanel(keyHeightPx, gapPx, cachedRadiusPx)
             PanelMode.CLIPBOARD -> buildClipboardPanel(keyHeightPx, gapPx, cachedRadiusPx)
         }
     }
@@ -670,19 +793,27 @@ private val letterRowsCompact = listOf(
         if (spaceTrackpadHintActive) {
             suggBox.visibility = View.GONE
             status.visibility = View.VISIBLE
-            status.text = "◀ Posun kurzora ▶"
-        } else if (pendingDeadKey != null) {
-            suggBox.visibility = View.GONE
-            status.visibility = View.VISIBLE
-            status.text = "Čaká znak pre: $pendingDeadKey"
-        } else if (cachedSpellSuggestions && currentSuggestions.isNotEmpty() && currentMode == PanelMode.LETTERS) {
-            status.visibility = View.GONE
-            suggBox.visibility = View.VISIBLE
-            renderSuggestionChips()
+            status.text = "◀  Posun kurzora  ▶"
+            for (sb in spaceButtonRefs) {
+                sb.text = "◀   Medzerník   ▶"
+            }
         } else {
-            suggBox.visibility = View.GONE
-            status.visibility = View.VISIBLE
-            status.text = ""
+            for (sb in spaceButtonRefs) {
+                sb.text = formatKeyLabel("SPACE")
+            }
+            if (pendingDeadKey != null) {
+                suggBox.visibility = View.GONE
+                status.visibility = View.VISIBLE
+                status.text = "Čaká znak pre: $pendingDeadKey"
+            } else if (cachedSpellSuggestions && currentSuggestions.isNotEmpty() && currentMode == PanelMode.LETTERS) {
+                status.visibility = View.GONE
+                suggBox.visibility = View.VISIBLE
+                renderSuggestionChips()
+            } else {
+                suggBox.visibility = View.GONE
+                status.visibility = View.VISIBLE
+                status.text = ""
+            }
         }
     }
 
@@ -844,6 +975,7 @@ private val letterRowsCompact = listOf(
             setOnClickListener {
                 performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                 currentMode = if (clipActive) PanelMode.LETTERS else PanelMode.CLIPBOARD
+                gifSearchInputActive = false
                 buildKeyboard()
             }
         }
@@ -961,8 +1093,9 @@ private val letterRowsCompact = listOf(
 
                 val isDiacriticKey = keyCode in listOf("´", "ˇ", "^", "¨")
 
+                // Na rozdelenej klávesnici je jeden dlhý spojený medzerník cez stred
                 val weight = when (keyCode) {
-                    "SPACE" -> if (isSplit) 2.2f else 3.6f
+                    "SPACE" -> if (isSplit) 5.4f else 3.8f
                     "SHIFT", "DEL", "123", "ABC", "ENTER" -> 1.35f
                     "EMOJI" -> 1.15f
                     else -> 1.0f
@@ -996,6 +1129,7 @@ private val letterRowsCompact = listOf(
                     textSize = when {
                         keyCode in listOf("´", "ˇ") -> 28f
                         keyCode in listOf("^", "¨") -> 25f
+                        keyCode == "123" -> 15f
                         isNumberRow -> 15f
                         else -> 18f
                     }
@@ -1021,8 +1155,12 @@ private val letterRowsCompact = listOf(
                 if (keyCode == "SHIFT") {
                     shiftButtonRef = btn
                 }
+                if (keyCode == "SPACE") {
+                    spaceButtonRefs.add(btn)
+                }
 
-                val hasLongPress = keyCode in listOf("SHIFT", "DEL", "SPACE") ||
+                // Dlhé podržanie špeciálnych znakov ("123") otvorí Emoji panel
+                val hasLongPress = keyCode in listOf("SHIFT", "DEL", "SPACE", "123") ||
                     longPressAlternatives.containsKey(keyCode.lowercase())
 
                 activeKeyEntries.add(KeyEntry(keyCode, btn, hasLongPress))
@@ -1044,9 +1182,8 @@ private val letterRowsCompact = listOf(
         val bottom = top + b.height
 
         // Pre široké klávesy (SPACE, SHIFT, DEL, ENTER) meriame vzdialenosť k najbližšiemu bodu vnútri jadra tlačidla
-        val clampedX = screenX.coerceIn(left + b.width * 0.15f, right - b.width * 0.15f)
-        // Mierny vertikálny posun ťažiska (+10 % výšky), pretože palec dopadá nižšie než stred písmena
-        val cy = (top + bottom) / 2f + (b.height * 0.10f)
+        val clampedX = screenX.coerceIn(left + b.width * 0.12f, right - b.width * 0.12f)
+        val cy = (top + bottom) / 2f + (b.height * 0.08f)
         val dx = screenX - clampedX
         val dy = screenY - cy
         return dx * dx + dy * dy
@@ -1133,6 +1270,7 @@ private val letterRowsCompact = listOf(
         val action = event.actionMasked
         val index = event.actionIndex
         val pointerId = event.getPointerId(index)
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop.toFloat()
 
         when (action) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
@@ -1159,50 +1297,54 @@ private val letterRowsCompact = listOf(
                     val dx = curX - state.startX
                     val dy = curY - state.startY
 
-                    // 0. Posun kurzora ťahaním po medzerníku (Spacebar Trackpad)
+                    // 0. Plynulý posun kurzora ťahaním po medzerníku (štýl Samsung klávesnice)
                     if (state.keyEntry.code == "SPACE") {
-                        if (!state.spaceTrackpadActive && abs(dx) > trackpadStepXPx * 1.3f) {
+                        val activationSlop = maxOf(touchSlop, 8f * resources.displayMetrics.density)
+                        if (!state.spaceTrackpadActive && abs(dx) > activationSlop) {
                             state.spaceTrackpadActive = true
                             state.longPressRunnable?.let { handler.removeCallbacks(it) }
                             state.lastTrackpadX = curX
                             state.lastTrackpadY = curY
                             spaceTrackpadHintActive = true
                             updateStatusIndicator()
-                            state.keyEntry.button.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            performCursorMoveHaptic(state.keyEntry.button)
                         }
                         if (state.spaceTrackpadActive) {
                             val deltaX = curX - state.lastTrackpadX
                             val deltaY = curY - state.lastTrackpadY
                             if (abs(deltaX) >= trackpadStepXPx) {
                                 val steps = (deltaX / trackpadStepXPx).toInt()
-                                val keyCodeMove = if (steps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
-                                repeat(abs(steps)) {
-                                    sendCursorDpadKey(keyCodeMove)
+                                if (steps != 0) {
+                                    moveCursorSmoothly(steps)
+                                    performCursorMoveHaptic(state.keyEntry.button)
+                                    state.lastTrackpadX += steps * trackpadStepXPx
                                 }
-                                state.keyEntry.button.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                                state.lastTrackpadX += steps * trackpadStepXPx
                             }
                             if (abs(deltaY) >= trackpadStepYPx) {
                                 val stepsY = (deltaY / trackpadStepYPx).toInt()
-                                val keyCodeMoveY = if (stepsY > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
-                                repeat(abs(stepsY)) {
-                                    sendCursorDpadKey(keyCodeMoveY)
+                                if (stepsY != 0) {
+                                    val keyCodeMoveY = if (stepsY > 0) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
+                                    repeat(abs(stepsY)) {
+                                        sendCursorDpadKey(keyCodeMoveY)
+                                    }
+                                    performCursorMoveHaptic(state.keyEntry.button)
+                                    state.lastTrackpadY += stepsY * trackpadStepYPx
                                 }
-                                state.lastTrackpadY += stepsY * trackpadStepYPx
                             }
                         }
                         continue
                     }
 
-                    // 1. Swipe diakritika (nahor alebo nadol podľa nastavenia)
+                    // 1. Okamžitá a symetrická swipe diakritika (nahor / nadol / oba smery)
                     if (cachedSwipeDiacriticDir != "off" &&
                         !state.swipeTriggered &&
                         !state.committedOnDown &&
                         !state.longPressTriggered
                     ) {
                         val validDir = when (cachedSwipeDiacriticDir) {
-                            "up" -> dy < -swipeThresholdPx && abs(dy) > abs(dx) * 1.2f
-                            "down" -> dy > swipeThresholdPx && abs(dy) > abs(dx) * 1.2f
+                            "up" -> dy <= -swipeThresholdPx && abs(dy) > abs(dx) * 1.05f
+                            "down" -> dy >= swipeThresholdPx && abs(dy) > abs(dx) * 1.05f
+                            "both" -> abs(dy) >= swipeThresholdPx && abs(dy) > abs(dx) * 1.05f
                             else -> false
                         }
                         if (validDir) {
@@ -1219,7 +1361,7 @@ private val letterRowsCompact = listOf(
                         }
                     }
 
-                    // 2. Anti-drift ochrana pri zdvíhaní palca: kláves sa prepne len pri úmyselnom presune hlboko do stredu iného klávesu
+                    // 2. Anti-drift ochrana pri zdvíhaní palca
                     if (!state.committedOnDown &&
                         !state.swipeTriggered &&
                         !state.longPressTriggered &&
@@ -1274,6 +1416,37 @@ private val letterRowsCompact = listOf(
         }
     }
 
+    private fun performCursorMoveHaptic(view: View) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            view.performHapticFeedback(HapticFeedbackConstants.TEXT_HANDLE_MOVE)
+        } else {
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    private fun moveCursorSmoothly(steps: Int) {
+        val ic = currentInputConnection ?: return
+        lastAutoSpaceAfterWordSuggestion = false
+        lastAutoSpaceAfterSentencePunct = false
+        val extracted = try {
+            ic.getExtractedText(ExtractedTextRequest(), 0)
+        } catch (_: Exception) {
+            null
+        }
+        if (extracted != null && extracted.text != null) {
+            val currentPos = extracted.selectionEnd
+            val targetPos = (currentPos + steps).coerceIn(0, extracted.text.length)
+            if (targetPos != currentPos) {
+                ic.setSelection(targetPos, targetPos)
+            }
+        } else {
+            val keyCodeMove = if (steps > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+            repeat(abs(steps)) {
+                sendCursorDpadKey(keyCodeMove)
+            }
+        }
+    }
+
     private fun scheduleLongPressForState(state: PointerState) {
         val keyCode = state.keyEntry.code
         val btn = state.keyEntry.button
@@ -1281,6 +1454,17 @@ private val letterRowsCompact = listOf(
 
         val r = Runnable {
             if (state.swipeTriggered) return@Runnable
+            if (keyCode == "123") {
+                state.longPressTriggered = true
+                hideKeyPreview()
+                btn.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                currentMode = PanelMode.EMOJI
+                lastAutoSpaceAfterSentencePunct = false
+                clearSuggestions()
+                flushPendingDeadKey()
+                buildKeyboard()
+                return@Runnable
+            }
             val baseAlternatives = longPressAlternatives[keyCode.lowercase()]
             if (!baseAlternatives.isNullOrEmpty()) {
                 state.longPressTriggered = true
@@ -1337,7 +1521,11 @@ private val letterRowsCompact = listOf(
                     btn.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                 }
                 state.longPressRunnable = r
-                handler.postDelayed(r, 220)
+                handler.postDelayed(r, 240)
+            }
+
+            "123" -> {
+                scheduleLongPressForState(state)
             }
 
             else -> {
@@ -1381,8 +1569,6 @@ private val letterRowsCompact = listOf(
             else -> handleKeyPress(state.keyEntry.code)
         }
     }
-
-
 
     private fun onKeyFingerUp(state: PointerState) {
         state.longPressRunnable?.let { handler.removeCallbacks(it) }
@@ -1445,6 +1631,11 @@ private val letterRowsCompact = listOf(
     }
 
     private fun commitSpaceWithOptionalAutocorrect() {
+        if (gifSearchInputActive) {
+            gifSearchQuery += " "
+            updateGifSearchBox()
+            return
+        }
         val ic = currentInputConnection ?: return
         lastAutoSpaceAfterSentencePunct = false
         flushPendingDeadKey()
@@ -1692,6 +1883,29 @@ private val letterRowsCompact = listOf(
     }
 
     private fun handleKeyPress(key: String) {
+        if (gifSearchInputActive) {
+            when (key) {
+                "ENTER" -> {
+                    gifSearchInputActive = false
+                    loadGifsForCurrentState(forceReload = true)
+                    buildKeyboard()
+                }
+                "SHIFT" -> toggleShiftTap()
+                "123", "ABC", "EMOJI" -> {}
+                "´", "ˇ", "^", "¨" -> {}
+                else -> {
+                    val ch = if (isShifted || isCapsLock) key.uppercase() else key
+                    gifSearchQuery += ch
+                    if (isShifted && !isCapsLock) {
+                        isShifted = false
+                        updateShiftVisuals()
+                    }
+                    updateGifSearchBox()
+                }
+            }
+            return
+        }
+
         val ic = currentInputConnection ?: return
 
         // Ochrana proti nechcenému dvojkliku toho istého písmena pri skĺznutí prsta (< 45 ms)
@@ -1725,6 +1939,7 @@ private val letterRowsCompact = listOf(
             }
             "ENTER" -> {
                 lastAutoSpaceAfterSentencePunct = false
+                lastAutoSpaceAfterWordSuggestion = false
                 clearSuggestions()
                 flushPendingDeadKey()
                 ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
@@ -1780,60 +1995,50 @@ private val letterRowsCompact = listOf(
             updateStatusIndicator()
             requestSpellCheckForCurrentWord()
         } else {
-            when (textToCommit) {
-                ".", "?", "!" -> {
-                    clearSuggestions()
-                    if (cachedAutoSpacePunctuation) {
-                        val before = ic.getTextBeforeCursor(2, 0)?.toString() ?: ""
-                        val shouldStripPrevSentenceSpace = lastAutoSpaceAfterSentencePunct &&
-                            before.length == 2 &&
-                            (before[0] == '.' || before[0] == '?' || before[0] == '!') &&
-                            before[1] == ' '
-                        val shouldStripSuggestionSpace = lastAutoSpaceAfterWordSuggestion &&
-                            before.endsWith(" ")
+            val attachingPunctuation = setOf(".", ",", "?", "!", ";", ":", ")", "]", "…")
+            if (textToCommit in attachingPunctuation) {
+                clearSuggestions()
+                val before = ic.getTextBeforeCursor(2, 0)?.toString() ?: ""
+                val hasTrailingSpaceBeforeCursor = before.endsWith(" ") || before.endsWith(" ")
+                val shouldStripPrevSentenceSpace = lastAutoSpaceAfterSentencePunct &&
+                    (textToCommit == "." || textToCommit == "?" || textToCommit == "!") &&
+                    before.length == 2 &&
+                    (before[0] == '.' || before[0] == '?' || before[0] == '!') &&
+                    before[1] == ' '
 
-                        if (shouldStripPrevSentenceSpace || shouldStripSuggestionSpace) {
-                            ic.deleteSurroundingText(1, 0)
-                        }
-                        ic.commitText("$textToCommit ", 1)
-                        lastAutoSpaceAfterSentencePunct = true
-                    } else {
-                        ic.commitText(textToCommit, 1)
-                        lastAutoSpaceAfterSentencePunct = false
-                    }
-                    lastAutoSpaceAfterWordSuggestion = false
+                // Odstráni automatickú medzeru vloženú po výbere slova zo slovníka pred interpunkciou
+                val shouldStripSuggestionSpace = lastAutoSpaceAfterWordSuggestion &&
+                    (hasTrailingSpaceBeforeCursor || before.isEmpty())
 
-                    if (!isCapsLock) {
-                        isShifted = true
-                        updateShiftVisuals()
-                    }
-                    return
+                if (shouldStripPrevSentenceSpace || shouldStripSuggestionSpace) {
+                    ic.deleteSurroundingText(1, 0)
                 }
-                "," -> {
-                    clearSuggestions()
-                    lastAutoSpaceAfterSentencePunct = false
-                    if (cachedAutoSpacePunctuation) {
-                        val before1 = ic.getTextBeforeCursor(1, 0)?.toString() ?: ""
-                        if (lastAutoSpaceAfterWordSuggestion && before1 == " ") {
-                            ic.deleteSurroundingText(1, 0)
-                        }
-                        ic.commitText(", ", 1)
-                    } else {
-                        ic.commitText(",", 1)
-                    }
-                    lastAutoSpaceAfterWordSuggestion = false
-                    return
-                }
-                else -> {
-                    lastAutoSpaceAfterSentencePunct = false
-                    lastAutoSpaceAfterWordSuggestion = false
+
+                val isSentenceEnd = textToCommit in setOf(".", "?", "!")
+                val addTrailingSpace = cachedAutoSpacePunctuation && textToCommit in setOf(".", ",", "?", "!", ";", ":")
+                if (addTrailingSpace) {
+                    ic.commitText("$textToCommit ", 1)
+                    lastAutoSpaceAfterSentencePunct = isSentenceEnd
+                } else {
                     ic.commitText(textToCommit, 1)
-                    if (textToCommit.length == 1 && textToCommit[0].isLetter()) {
-                        requestSpellCheckForCurrentWord()
-                    } else {
-                        clearSuggestions()
-                    }
+                    lastAutoSpaceAfterSentencePunct = false
                 }
+                lastAutoSpaceAfterWordSuggestion = false
+
+                if (isSentenceEnd && !isCapsLock) {
+                    isShifted = true
+                    updateShiftVisuals()
+                }
+                return
+            }
+
+            lastAutoSpaceAfterSentencePunct = false
+            lastAutoSpaceAfterWordSuggestion = false
+            ic.commitText(textToCommit, 1)
+            if (textToCommit.length == 1 && textToCommit[0].isLetter()) {
+                requestSpellCheckForCurrentWord()
+            } else {
+                clearSuggestions()
             }
         }
 
@@ -1862,6 +2067,7 @@ private val letterRowsCompact = listOf(
     private fun formatKeyLabel(key: String): String = when (key) {
         "SHIFT" -> if (isCapsLock) "⇪" else "⇧"
         "DEL" -> "⌫"
+        "123" -> "?123"
         "EMOJI" -> "😀"
         "SPACE" -> "Medzerník"
         "ENTER" -> "↵"
@@ -1878,6 +2084,14 @@ private val letterRowsCompact = listOf(
     }
 
     private fun performDelete() {
+        if (gifSearchInputActive) {
+            if (gifSearchQuery.isNotEmpty()) {
+                gifSearchQuery = gifSearchQuery.dropLast(1)
+                updateGifSearchBox()
+            }
+            return
+        }
+
         val ic = currentInputConnection ?: return
         lastAutoSpaceAfterSentencePunct = false
         lastAutoSpaceAfterWordSuggestion = false
@@ -1921,9 +2135,34 @@ private val letterRowsCompact = listOf(
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachHoldToDelete(btn: Button) {
+        btn.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.isPressed = true
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    performDelete()
+                    isDeleting = true
+                    handler.postDelayed(deleteRunnable, 340)
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.isPressed = false
+                    isDeleting = false
+                    handler.removeCallbacks(deleteRunnable)
+                }
+            }
+            true
+        }
+    }
+
     private fun buildEmojiPanel(keyHeightPx: Int, gapPx: Int, radiusPx: Float) {
         val density = resources.displayMetrics.density
         val totalHeight = (keyHeightPx * 4.6f).toInt()
+        val categories = getActiveEmojiCategories()
+        if (selectedEmojiCategory !in categories.indices) {
+            selectedEmojiCategory = 1.coerceIn(0, categories.lastIndex)
+        }
 
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1937,17 +2176,17 @@ private val letterRowsCompact = listOf(
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                (40 * density).toInt()
+                (38 * density).toInt()
             ).apply {
                 setMargins(0, 0, 0, gapPx)
             }
         }
 
-        emojiCategories.forEachIndexed { index, (icon, _) ->
+        categories.forEachIndexed { index, (icon, _) ->
             val selected = index == selectedEmojiCategory
             val tabBtn = Button(this).apply {
                 text = icon
-                textSize = 18f
+                textSize = 16f
                 setPadding(0, 0, 0, 0)
                 background = createKeyDrawable(
                     if (selected) "#2E5BFF" else "#222222",
@@ -1955,7 +2194,7 @@ private val letterRowsCompact = listOf(
                     radiusPx
                 )
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                    setMargins(gapPx / 2, 0, gapPx / 2, 0)
+                    setMargins(gapPx / 3, 0, gapPx / 3, 0)
                 }
                 setOnClickListener {
                     performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -1979,7 +2218,7 @@ private val letterRowsCompact = listOf(
             orientation = LinearLayout.VERTICAL
         }
 
-        val emojis = emojiCategories[selectedEmojiCategory].second
+        val emojis = categories[selectedEmojiCategory].second
         val cols = 8
         for (chunk in emojis.chunked(cols)) {
             val row = LinearLayout(this).apply {
@@ -2003,8 +2242,10 @@ private val letterRowsCompact = listOf(
                         setOnClickListener {
                             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                             lastAutoSpaceAfterSentencePunct = false
+                            lastAutoSpaceAfterWordSuggestion = false
                             flushPendingDeadKey()
                             currentInputConnection?.commitText(emoji, 1)
+                            addRecentEmoji(emoji)
                         }
                     }
                 }
@@ -2031,11 +2272,29 @@ private val letterRowsCompact = listOf(
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             background = createKeyDrawable("#2A2A2A", "#444444", radiusPx)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.5f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.3f).apply {
                 setMargins(gapPx / 2, 0, gapPx / 2, 0)
             }
             setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                 currentMode = PanelMode.LETTERS
+                buildKeyboard()
+            }
+        }
+
+        val gifBtn = Button(this).apply {
+            text = "GIF"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#93C5FD"))
+            background = createKeyDrawable("#1E3A8A", "#2E5BFF", radiusPx)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.3f).apply {
+                setMargins(gapPx / 2, 0, gapPx / 2, 0)
+            }
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                currentMode = PanelMode.GIF
+                gifSearchInputActive = false
                 buildKeyboard()
             }
         }
@@ -2048,17 +2307,536 @@ private val letterRowsCompact = listOf(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
                 setMargins(gapPx / 2, 0, gapPx / 2, 0)
             }
-            setOnClickListener {
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                performDelete()
-            }
         }
+        attachHoldToDelete(delBtn)
 
         bottomBar.addView(backBtn)
+        bottomBar.addView(gifBtn)
         bottomBar.addView(delBtn)
         panel.addView(bottomBar)
 
         rootLayout.addView(panel)
+    }
+
+    private fun updateGifSearchBox() {
+        val tv = gifSearchBoxText ?: return
+        tv.text = if (gifSearchQuery.isEmpty()) {
+            "Zadaj hľadaný výraz pre GIF..."
+        } else {
+            gifSearchQuery
+        }
+        tv.setTextColor(if (gifSearchQuery.isEmpty()) Color.parseColor("#888888") else Color.WHITE)
+    }
+
+    private fun buildGifPanel(keyHeightPx: Int, gapPx: Int, radiusPx: Float) {
+        val density = resources.displayMetrics.density
+        val totalHeight = (keyHeightPx * 4.6f).toInt()
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                totalHeight
+            )
+        }
+
+        // Horný vyhľadávací a kategóriový riadok pre GIFy
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (38 * density).toInt()
+            ).apply {
+                setMargins(gapPx / 2, 0, gapPx / 2, gapPx)
+            }
+        }
+
+        val searchBox = TextView(this).apply {
+            textSize = 14f
+            gravity = Gravity.CENTER_VERTICAL
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding((12 * density).toInt(), 0, (12 * density).toInt(), 0)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1E1E1E"))
+                cornerRadius = radiusPx
+                setStroke(
+                    (1.5f * density).toInt(),
+                    Color.parseColor(if (gifSearchInputActive) "#2E5BFF" else "#3A3A3A")
+                )
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                setMargins(0, 0, gapPx / 2, 0)
+            }
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                gifSearchInputActive = !gifSearchInputActive
+                buildKeyboard()
+            }
+        }
+        gifSearchBoxText = searchBox
+        updateGifSearchBox()
+        searchRow.addView(searchBox)
+
+        if (gifSearchQuery.isNotEmpty()) {
+            val clearSearchBtn = Button(this).apply {
+                text = "✕"
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                setPadding(0, 0, 0, 0)
+                background = createKeyDrawable("#2A2A2A", "#444444", radiusPx)
+                layoutParams = LinearLayout.LayoutParams(
+                    (38 * density).toInt(),
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                ).apply {
+                    setMargins(0, 0, gapPx / 2, 0)
+                }
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    gifSearchQuery = ""
+                    gifSearchInputActive = false
+                    lastLoadedGifKey = ""
+                    buildKeyboard()
+                }
+            }
+            searchRow.addView(clearSearchBtn)
+        }
+
+        val searchActionBtn = Button(this).apply {
+            text = "🔍"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, 0)
+            background = createKeyDrawable("#2E5BFF", "#5B7FFF", radiusPx)
+            layoutParams = LinearLayout.LayoutParams(
+                (44 * density).toInt(),
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                if (gifSearchQuery.isNotBlank()) {
+                    gifSearchInputActive = false
+                    loadGifsForCurrentState(forceReload = true)
+                    buildKeyboard()
+                } else {
+                    gifSearchInputActive = !gifSearchInputActive
+                    buildKeyboard()
+                }
+            }
+        }
+        searchRow.addView(searchActionBtn)
+        panel.addView(searchRow)
+
+        if (gifSearchInputActive) {
+            // Kompaktná klávesnica na zadanie vyhľadávania GIFu
+            val miniRows = listOf(
+                listOf("q", "w", "e", "r", "t", "z", "u", "i", "o", "p"),
+                listOf("a", "s", "d", "f", "g", "h", "j", "k", "l"),
+                listOf("SHIFT", "y", "x", "c", "v", "b", "n", "m", "DEL"),
+                listOf("SPACE", "ENTER")
+            )
+            val miniHeight = ((totalHeight - (92 * density).toInt()) / 4).coerceAtLeast((34 * density).toInt())
+            rootLayout.addView(panel)
+            buildMultiTouchKeyGrid(miniRows, miniHeight, gapPx, radiusPx, isSplit = false)
+            return
+        }
+
+        // Horizontálne rýchle kategórie GIFov
+        val catScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (34 * density).toInt()
+            ).apply {
+                setMargins(0, 0, 0, gapPx)
+            }
+        }
+        val catRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        gifCategories.forEachIndexed { idx, (label, _) ->
+            val selected = gifSearchQuery.isBlank() && idx == selectedGifCategory
+            val chip = Button(this).apply {
+                text = label
+                isAllCaps = false
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.WHITE)
+                setPadding((10 * density).toInt(), 0, (10 * density).toInt(), 0)
+                background = createKeyDrawable(
+                    if (selected) "#2E5BFF" else "#222222",
+                    "#3B6EFF",
+                    radiusPx
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                ).apply {
+                    setMargins(gapPx / 2, 0, gapPx / 2, 0)
+                }
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    gifSearchQuery = ""
+                    selectedGifCategory = idx
+                    lastLoadedGifKey = ""
+                    loadGifsForCurrentState(forceReload = true)
+                    buildKeyboard()
+                }
+            }
+            catRow.addView(chip)
+        }
+        catScroll.addView(catRow)
+        panel.addView(catScroll)
+
+        // Mriežka náhľadov GIFov
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        val gridWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(gapPx / 2, 0, gapPx / 2, 0)
+        }
+        gifGridContainer = gridWrap
+
+        val statusLbl = TextView(this).apply {
+            text = "Načítavam GIFy..."
+            textSize = 13f
+            setTextColor(Color.parseColor("#93C5FD"))
+            gravity = Gravity.CENTER
+            setPadding(0, (16 * density).toInt(), 0, (16 * density).toInt())
+        }
+        gifStatusLabel = statusLbl
+        gridWrap.addView(statusLbl)
+
+        scroll.addView(gridWrap)
+        panel.addView(scroll)
+
+        // Spodná lišta: ABC | 😀 Emoji | ⌫
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (44 * density).toInt()
+            ).apply {
+                setMargins(0, gapPx, 0, 0)
+            }
+        }
+
+        val backBtn = Button(this).apply {
+            text = "ABC"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = createKeyDrawable("#2A2A2A", "#444444", radiusPx)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.3f).apply {
+                setMargins(gapPx / 2, 0, gapPx / 2, 0)
+            }
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                currentMode = PanelMode.LETTERS
+                buildKeyboard()
+            }
+        }
+
+        val emojiBackBtn = Button(this).apply {
+            text = "😀 Emoji"
+            isAllCaps = false
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = createKeyDrawable("#2A2A2A", "#444444", radiusPx)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.3f).apply {
+                setMargins(gapPx / 2, 0, gapPx / 2, 0)
+            }
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                currentMode = PanelMode.EMOJI
+                buildKeyboard()
+            }
+        }
+
+        val delBtn = Button(this).apply {
+            text = "⌫"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            background = createKeyDrawable("#2A2A2A", "#444444", radiusPx)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                setMargins(gapPx / 2, 0, gapPx / 2, 0)
+            }
+        }
+        attachHoldToDelete(delBtn)
+
+        bottomBar.addView(backBtn)
+        bottomBar.addView(emojiBackBtn)
+        bottomBar.addView(delBtn)
+        panel.addView(bottomBar)
+
+        rootLayout.addView(panel)
+        loadGifsForCurrentState(forceReload = false)
+    }
+
+    private fun loadGifsForCurrentState(forceReload: Boolean) {
+        val query = if (gifSearchQuery.isNotBlank()) {
+            gifSearchQuery.trim()
+        } else {
+            gifCategories.getOrNull(selectedGifCategory)?.second ?: ""
+        }
+        val cacheKey = "q:$query"
+        if (!forceReload && cacheKey == lastLoadedGifKey && cachedGifItems.isNotEmpty()) {
+            renderGifGrid(cachedGifItems)
+            return
+        }
+
+        gifStatusLabel?.visibility = View.VISIBLE
+        gifStatusLabel?.text = "Načítavam GIFy..."
+
+        gifExecutor.execute {
+            val fetched = fetchGifsFromTenor(query)
+            handler.post {
+                if (currentMode != PanelMode.GIF) return@post
+                if (fetched.isNotEmpty()) {
+                    lastLoadedGifKey = cacheKey
+                    cachedGifItems = fetched
+                    renderGifGrid(fetched)
+                } else {
+                    gifStatusLabel?.visibility = View.VISIBLE
+                    gifStatusLabel?.text = "Nepodarilo sa načítať GIFy (skontroluj pripojenie k internetu)"
+                }
+            }
+        }
+    }
+
+    private fun fetchGifsFromTenor(query: String): List<GifItem> {
+        val results = mutableListOf<GifItem>()
+        try {
+            val encoded = URLEncoder.encode(query, "UTF-8")
+            val endpoint = if (query.isBlank()) {
+                "https://g.tenor.com/v1/trending?key=LIVDSRZULELA&limit=24&media_filter=minimal"
+            } else {
+                "https://g.tenor.com/v1/search?q=$encoded&key=LIVDSRZULELA&limit=24&media_filter=minimal"
+            }
+            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 7000
+                readTimeout = 7000
+                requestMethod = "GET"
+            }
+            if (conn.responseCode == 200) {
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val root = JSONObject(body)
+                val arr = root.optJSONArray("results") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", "gif_$i")
+                    val title = obj.optString("content_description", "GIF")
+                    val mediaArr = obj.optJSONArray("media") ?: continue
+                    val mediaObj = mediaArr.optJSONObject(0) ?: continue
+                    val tinyGif = mediaObj.optJSONObject("tinygif")
+                    val gifObj = mediaObj.optJSONObject("gif")
+                    val nanoGif = mediaObj.optJSONObject("nanogif")
+
+                    val previewUrl = tinyGif?.optString("preview")?.takeIf { it.isNotBlank() }
+                        ?: nanoGif?.optString("preview")?.takeIf { it.isNotBlank() }
+                        ?: tinyGif?.optString("url")?.takeIf { it.isNotBlank() }
+                        ?: continue
+                    val fullUrl = tinyGif?.optString("url")?.takeIf { it.isNotBlank() }
+                        ?: gifObj?.optString("url")?.takeIf { it.isNotBlank() }
+                        ?: previewUrl
+
+                    results.add(GifItem(id = id, title = title, previewUrl = previewUrl, fullGifUrl = fullUrl))
+                }
+            }
+            conn.disconnect()
+        } catch (_: Exception) {
+        }
+        return results
+    }
+
+    private fun renderGifGrid(items: List<GifItem>) {
+        val grid = gifGridContainer ?: return
+        val density = resources.displayMetrics.density
+        grid.removeAllViews()
+
+        for (pair in items.chunked(2)) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    (92 * density).toInt()
+                ).apply {
+                    setMargins(0, 0, 0, (6 * density).toInt())
+                }
+            }
+
+            for (i in 0 until 2) {
+                val item = pair.getOrNull(i)
+                if (item == null) {
+                    val spacer = View(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                    }
+                    row.addView(spacer)
+                    continue
+                }
+
+                val card = FrameLayout(this).apply {
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#1E1E1E"))
+                        cornerRadius = cachedRadiusPx
+                        setStroke((1 * density).toInt(), Color.parseColor("#333333"))
+                    }
+                    clipToOutline = true
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                        setMargins((3 * density).toInt(), 0, (3 * density).toInt(), 0)
+                    }
+                    setOnClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        downloadAndCommitGif(item)
+                    }
+                }
+
+                val imgView = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                }
+                card.addView(imgView)
+
+                val badge = TextView(this).apply {
+                    text = "GIF"
+                    textSize = 10f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    setPadding((6 * density).toInt(), (2 * density).toInt(), (6 * density).toInt(), (2 * density).toInt())
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#AA000000"))
+                        cornerRadius = 6 * density
+                    }
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.BOTTOM or Gravity.START
+                    ).apply {
+                        setMargins((6 * density).toInt(), 0, 0, (6 * density).toInt())
+                    }
+                }
+                card.addView(badge)
+
+                val cachedBmp = gifThumbCache.get(item.previewUrl)
+                if (cachedBmp != null) {
+                    imgView.setImageBitmap(cachedBmp)
+                } else {
+                    gifExecutor.execute {
+                        val bmp = downloadBitmap(item.previewUrl)
+                        if (bmp != null) {
+                            gifThumbCache.put(item.previewUrl, bmp)
+                            handler.post {
+                                imgView.setImageBitmap(bmp)
+                            }
+                        }
+                    }
+                }
+
+                row.addView(card)
+            }
+            grid.addView(row)
+        }
+    }
+
+    private fun downloadBitmap(urlStr: String): Bitmap? {
+        return try {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6000
+                readTimeout = 6000
+            }
+            val bmp = conn.inputStream.use { BitmapFactory.decodeStream(it) }
+            conn.disconnect()
+            bmp
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun downloadAndCommitGif(item: GifItem) {
+        Toast.makeText(this, "Vkladám GIF...", Toast.LENGTH_SHORT).show()
+        gifExecutor.execute {
+            try {
+                val gifsDir = File(cacheDir, "gifs").apply { mkdirs() }
+                // Vyčisti staršie dočasné GIFy
+                gifsDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(15)?.forEach { it.delete() }
+
+                val safeId = item.id.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                val outFile = File(gifsDir, "gif_$safeId.gif")
+                if (!outFile.exists() || outFile.length() == 0L) {
+                    val conn = (URL(item.fullGifUrl).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 8000
+                        readTimeout = 8000
+                    }
+                    conn.inputStream.use { input ->
+                        FileOutputStream(outFile).use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    conn.disconnect()
+                }
+
+                handler.post {
+                    commitGifFileToApp(outFile, item.title.ifBlank { "GIF" })
+                }
+            } catch (_: Exception) {
+                handler.post {
+                    Toast.makeText(this, "Nepodarilo sa stiahnuť GIF", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun commitGifFileToApp(gifFile: File, description: String) {
+        val ic = currentInputConnection ?: return
+        val editorInfo = currentEditorInfo ?: return
+
+        val contentUri = try {
+            FileProvider.getUriForFile(this, "$packageName.fileprovider", gifFile)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Chyba pri príprave GIF súboru", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val supportedMimes = EditorInfoCompat.getContentMimeTypes(editorInfo)
+        val supportsGif = supportedMimes.any {
+            ClipDescription.compareMimeTypes(it, "image/gif") || ClipDescription.compareMimeTypes(it, "image/*")
+        }
+
+        if (!supportsGif) {
+            Toast.makeText(this, "Táto aplikácia nepodporuje vkladanie GIFov", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val info = InputContentInfoCompat(
+            contentUri,
+            ClipDescription(description, arrayOf("image/gif")),
+            null
+        )
+        val ok = InputConnectionCompat.commitContent(
+            ic,
+            editorInfo,
+            info,
+            InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION,
+            null
+        )
+        if (ok) {
+            lastAutoSpaceAfterSentencePunct = false
+            lastAutoSpaceAfterWordSuggestion = false
+            currentMode = PanelMode.LETTERS
+            buildKeyboard()
+        } else {
+            Toast.makeText(this, "Nepodarilo sa vložiť GIF", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun buildClipboardPanel(keyHeightPx: Int, gapPx: Int, radiusPx: Float) {
